@@ -2,7 +2,7 @@ import { Body, Controller, Get, Param, Post, Put, Query, UseGuards, UseIntercept
 import { UUID } from 'crypto';
 import { AuthGuard } from 'src/auth/guard/auth.guard';
 import { AuthInterceptor } from 'src/auth/middleware/interceptor.middleware';
-import { CreateCustomer, CreateEnquiry, CreateProcess, CreateRole, CreateSupplier, CreateUser, CreateVendor, DeleteByIdDto, UpdateEnquiryStatus, UpdateNotificationToken,UpdateProcess,UpdateUserDto, UpdateUserPassword, VendorPaymentDto } from 'src/dto/admin.dto';
+import { CreateCustomDashboard, CreateCustomer, CreateEnquiry, CreateProcess, CreateRole, CreateSupplier, CreateUser, CreateVendor, DeleteByIdDto, UpdateEnquiryStatus, UpdateNotificationToken,UpdateProcess,UpdateUserDto, UpdateUserPassword, VendorPaymentDto } from 'src/dto/admin.dto';
 import { Pagination } from 'src/dto/pagination.dto';
 import { AdminService } from './admin.service';
 
@@ -205,5 +205,30 @@ export class AdminController {
     @Post('/marketingDashboard')
     marketingDashboardData(@Body() cmd: UpdateNotificationToken){
         return this.adminService.getMarketingDashboardData(cmd);
+    }
+
+    @Post('/createCustomDashboard')
+    createCustomDashboard(@Body() createCustomDashboard: CreateCustomDashboard){
+        return this.adminService.createCustomDashboard(createCustomDashboard);
+    }
+
+    @Put('/updateCustomDashboard')
+    updateCustomDashboard(@Body() updateCustomDashboard: CreateCustomDashboard){
+        return this.adminService.updateCustomDashboard(updateCustomDashboard);
+    }
+
+    @Post('/deleteCustomDashboard')
+    deleteCustomDashboard(@Body() deleteCustomDashboardDto: DeleteByIdDto){
+        return this.adminService.deleteCustomDashboard(deleteCustomDashboardDto);
+    }
+
+    @Get('/customDashboards')
+    getCustomDashboards(@Query() pagination: Pagination){
+        return this.adminService.getAllCustomDashboards(pagination)
+    }
+
+    @Get('/customDashboards/:id')
+    getCustomDashboardById(@Param('id') id:UUID){
+        return this.adminService.getCustomDashboardById(id)
     }
 }

@@ -20,12 +20,13 @@ import { QuotationModule } from "src/quotation/quotation.module";
 import { NotificationService } from "src/common/notification.service";
 import { FirebaseProvider } from "src/common/firebase.provider";
 import { VendorPaymentEntity } from "src/model/vendor_payment.entity";
+import { CustomDashboardEntity } from "src/model/custom_dashboard.entity";
 
 @Module({
     imports: [TypeOrmModule.forFeature([RoleEntity, UserEntity, ProcessEntity, VendorEntity,
         VendorProcessEntity, SupplierEntity, CustomerEntity, PartProcessEntity, PartProcessVendorEntity,
         PartEntity, ProductionMachinePartEntity, ProductionMachineBoughtoutEntity, OrderConfirmationEntity,
-        EnquiryEntity, VendorPaymentEntity]), QuotationModule],
+        EnquiryEntity, VendorPaymentEntity, CustomDashboardEntity]), QuotationModule],
     controllers: [AdminController],
     providers: [AdminService, FirebaseProvider, NotificationService]
   })

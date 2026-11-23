@@ -55,6 +55,7 @@ import { VendorProcessInvoiceEntity } from './model/vendor_process_invoice.entit
 import { SupplierPaymentEntity } from './model/supplier_payment.entity';
 import { PurchaseOrderEntity } from './model/purchase_order.entity';
 import { InvoiceEntity } from './model/invoice.entity';
+import { CustomDashboardEntity } from './model/custom_dashboard.entity';
 ConfigModule.forRoot()
 
 @Module({
@@ -75,7 +76,8 @@ ConfigModule.forRoot()
         ProductionPartRescheduleEntity, ProductionMachineBoughtoutEntity, ProductionMachineHistoryEntity,
         PartMachineEntity, BoughtoutMachineEntity, AssemblyMachineSubEntity, AssemblyMachineMainEntity, AssemblyMachineSectionEntity,
         SparesQuotationEntity, EnquiryEntity, AttendanceEntity, LeaveRequestEntity, DeliveryChallanEntity,
-        VendorPaymentEntity, VendorProcessInvoiceEntity, SupplierPaymentEntity, PurchaseOrderEntity, InvoiceEntity],
+        VendorPaymentEntity, VendorProcessInvoiceEntity, SupplierPaymentEntity, PurchaseOrderEntity, InvoiceEntity,
+        CustomDashboardEntity],
       synchronize: true,
     }),
     MulterModule.register({

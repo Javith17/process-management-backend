@@ -3,8 +3,9 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { UUID } from 'crypto';
 import { quotation_terms } from 'src/common/constants';
 import { NotificationService } from 'src/common/notification.service';
-import { CreateCustomer, CreateEnquiry, CreateProcess, CreateRole, CreateSupplier, CreateUser, CreateVendor, CreateVendorProcess, DeleteByIdDto, UpdateEnquiryStatus, UpdateNotificationToken,UpdateProcess,UpdateUserDto, UpdateUserPassword, VendorPaymentDto } from 'src/dto/admin.dto';
+import { CreateCustomDashboard, CreateCustomer, CreateEnquiry, CreateProcess, CreateRole, CreateSupplier, CreateUser, CreateVendor, CreateVendorProcess, DeleteByIdDto, UpdateEnquiryStatus, UpdateNotificationToken,UpdateProcess,UpdateUserDto, UpdateUserPassword, VendorPaymentDto } from 'src/dto/admin.dto';
 import { Pagination } from 'src/dto/pagination.dto';
+import { CustomDashboardEntity } from 'src/model/custom_dashboard.entity';
 import { CustomerEntity } from 'src/model/customer.entity';
 import { EnquiryEntity } from 'src/model/enquiry.entity';
 import { OrderConfirmationEntity } from 'src/model/order_confirmation.entity';
@@ -42,15 +43,35 @@ export class AdminService {
         @InjectRepository(OrderConfirmationEntity) private orderConfimationRepo: Repository<OrderConfirmationEntity>,
         @InjectRepository(EnquiryEntity) private enquiryRepo: Repository<EnquiryEntity>,
         @InjectRepository(VendorPaymentEntity) private vendorPaymentRepo: Repository<VendorPaymentEntity>,
+        @InjectRepository(CustomDashboardEntity) private customDashboardRepository: Repository<CustomDashboardEntity>,
         private quotationService: QuotationService,
         private notificationService: NotificationService
     ) { }
+
+    // Accepts either one of the fixed dashboard layouts, or a reference to a custom
+    // dashboard stored as `custom:<customDashboardId>` (see CustomDashboardEntity).
+    private readonly fixedDashboards = ['Super Admin', 'Admin', 'Followup', 'Store', 'Engineer', 'None'];
+
+    private async assertValidDashboard(dashboard?: string) {
+        if (!dashboard || this.fixedDashboards.includes(dashboard)) {
+            return;
+        }
+        if (dashboard.startsWith('custom:')) {
+            const customDashboardId = dashboard.slice('custom:'.length);
+            const customDashboard = await this.customDashboardRepository.findOne({ where: { id: customDashboardId as UUID, is_active: true } });
+            if (customDashboard) {
+                return;
+            }
+        }
+        throw new HttpException("Invalid dashboard", HttpStatus.BAD_REQUEST);
+    }
 
     async createRole(roleDto: CreateRole) {
         const role = await this.roleRepository.findOne({ where: { role_name: roleDto.role_name }});
         if (role) {
             return { message: "Role name already exists" }
         }
+        await this.assertValidDashboard(roleDto.dashboard);
         const newRole = await this.roleRepository.create({
             role_code: roleDto.role_code,
             role_name: roleDto.role_name,
@@ -66,6 +87,7 @@ export class AdminService {
         if (!role) {
             return { message: "Invalid Role" }
         }
+        await this.assertValidDashboard(roleDto.dashboard);
         role.screens = roleDto.screens;
         role.dashboard = roleDto.dashboard ?? role.dashboard;
         await this.roleRepository.update(roleDto.id, role);
@@ -109,6 +131,72 @@ export class AdminService {
             return { role: role.at(0) };
         }
         throw new HttpException("No role found", HttpStatus.NOT_FOUND)
+    }
+
+    async createCustomDashboard(dto: CreateCustomDashboard) {
+        const existing = await this.customDashboardRepository.findOne({ where: { name: dto.name } });
+        if (existing) {
+            return { message: "Name already exists" }
+        }
+        const newCustomDashboard = this.customDashboardRepository.create({
+            name: dto.name,
+            widgets: (dto.widgets || []) as any
+        })
+        await this.customDashboardRepository.save(newCustomDashboard)
+        return newCustomDashboard
+    }
+
+    async updateCustomDashboard(dto: CreateCustomDashboard) {
+        const customDashboard = await this.customDashboardRepository.findOne({ where: { id: dto.id } });
+        if (!customDashboard) {
+            return { message: "Invalid custom dashboard" }
+        }
+        const existing = await this.customDashboardRepository.findOne({ where: { name: dto.name } });
+        if (existing && existing.id != dto.id) {
+            return { message: "Name already exists" }
+        }
+        customDashboard.name = dto.name;
+        customDashboard.widgets = (dto.widgets || []) as any;
+        await this.customDashboardRepository.update(dto.id, customDashboard);
+        return { id: customDashboard.id, message: "Custom dashboard updated successfully" }
+    }
+
+    async deleteCustomDashboard(deleteDto: DeleteByIdDto) {
+        const customDashboard = await this.customDashboardRepository.findOne({ where: { id: deleteDto.id as UUID } });
+        if (!customDashboard) {
+            return { message: "Custom dashboard not found" }
+        }
+        await this.customDashboardRepository.update(deleteDto.id as UUID, { is_active: false } as Partial<CustomDashboardEntity>);
+        return { message: "Custom dashboard deleted successfully" }
+    }
+
+    async getAllCustomDashboards(pagination: Pagination) {
+        let query = this.customDashboardRepository.createQueryBuilder('custom_dashboards')
+            .select(['custom_dashboards.id', 'custom_dashboards.name', 'custom_dashboards.widgets'])
+            .where({ is_active: true })
+
+        if (pagination?.page) {
+            query = query
+                .limit(pagination.limit)
+                .offset((pagination.page - 1) * pagination.limit)
+        }
+
+        if (pagination?.search) {
+            query = query.andWhere('LOWER(custom_dashboards.name) LIKE :name', { name: `%${pagination.search.toLowerCase()}%` })
+        }
+
+        const [list, count] = await query.getManyAndCount()
+        return {
+            list, count
+        }
+    }
+
+    async getCustomDashboardById(id: UUID) {
+        const customDashboard = await this.customDashboardRepository.find({ select: ['id', 'name', 'widgets'], where: { is_active: true, id: id } })
+        if (customDashboard.length > 0) {
+            return { customDashboard: customDashboard.at(0) };
+        }
+        throw new HttpException("No custom dashboard found", HttpStatus.NOT_FOUND)
     }
 
     async createNewUser(userDto: CreateUser) {

@@ -1,4 +1,4 @@
-import { IsArray, IsBoolean, IsDateString, IsIn, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUUID } from "class-validator";
+import { IsArray, IsBoolean, IsDateString, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUUID } from "class-validator";
 import { UUID } from "crypto";
 
 export class DeleteByIdDto {
@@ -22,9 +22,47 @@ export class CreateRole {
     @IsArray()
     screens: [];
 
-    @IsIn(['Super Admin', 'Admin', 'Followup', 'Store', 'Engineer', 'None'])
+    // Either one of the fixed layouts ('Super Admin'/'Admin'/'Followup'/'Store'/'Engineer'/'None')
+    // or a reference to a custom dashboard, stored as `custom:<customDashboardId>` — validated in
+    // AdminService.createRole/updateRole since the shape (a uuid suffix) isn't a static whitelist.
+    @IsString()
     @IsOptional()
     dashboard: string;
+}
+
+export class CreateCustomDashboardWidget {
+    @IsString()
+    @IsNotEmpty()
+    id: string;
+
+    @IsString()
+    @IsNotEmpty()
+    widgetKey: string;
+
+    @IsNumber()
+    x: number;
+
+    @IsNumber()
+    y: number;
+
+    @IsNumber()
+    w: number;
+
+    @IsNumber()
+    h: number;
+}
+
+export class CreateCustomDashboard {
+    @IsString()
+    @IsOptional()
+    id: UUID;
+
+    @IsString()
+    @IsNotEmpty()
+    name: string;
+
+    @IsArray()
+    widgets: CreateCustomDashboardWidget[];
 }
 
 
