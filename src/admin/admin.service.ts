@@ -23,6 +23,7 @@ import { VendorProcessEntity } from 'src/model/vendorProcess.entity';
 import { VendorPaymentEntity } from 'src/model/vendor_payment.entity';
 import { QuotationService } from 'src/quotation/quotation.service';
 import { Repository } from 'typeorm';
+import { FinanceService } from 'src/finance/finance.service';
 
 @Injectable()
 export class AdminService {
@@ -45,7 +46,8 @@ export class AdminService {
         @InjectRepository(VendorPaymentEntity) private vendorPaymentRepo: Repository<VendorPaymentEntity>,
         @InjectRepository(CustomDashboardEntity) private customDashboardRepository: Repository<CustomDashboardEntity>,
         private quotationService: QuotationService,
-        private notificationService: NotificationService
+        private notificationService: NotificationService,
+        private financeService: FinanceService
     ) { }
 
     // Accepts either one of the fixed dashboard layouts, or a reference to a custom
@@ -602,12 +604,25 @@ export class AdminService {
             .execute()
 
         if (Number(vendorPaymentDto.paid_amount) > 0) {
-            await this.vendorPaymentRepo.save({
+            const savedVendorPayment = await this.vendorPaymentRepo.save({
                 vendor_id: vendorPaymentDto.vendor_id,
                 paid_amount: String(vendorPaymentDto.paid_amount),
                 mode: vendorPaymentDto.mode,
                 remarks: vendorPaymentDto.remarks,
                 paid_by: vendorPaymentDto.paid_by
+            })
+
+            await this.financeService.recordAutoTransaction({
+                transaction_type: 'Pay',
+                amount: Number(vendorPaymentDto.paid_amount),
+                mode: vendorPaymentDto.mode,
+                remarks: vendorPaymentDto.remarks,
+                payee_type: 'vendor',
+                payee_id: vendorPaymentDto.vendor_id,
+                payee_name: vendor.vendor_name,
+                paid_by: vendorPaymentDto.paid_by,
+                vendor_payment_id: savedVendorPayment.id,
+                default_category_name: 'Vendor Payment'
             })
         }
 

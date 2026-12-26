@@ -31,8 +31,13 @@ export class AuthInterceptor implements NestInterceptor{
                     request.body.approved_rejected_by = decoded.userId
                 }else if(request?.route?.path?.includes('updateAssembly')){
                     request.body.assembled_by = decoded.userId
-                }else if(request?.route?.path?.includes('recordVendorProcessPayment') || request?.route?.path?.includes('vendorPayment')){
+                }else if(request?.route?.path?.includes('recordVendorProcessPayment') || request?.route?.path?.includes('vendorPayment')
+                || request?.route?.path?.includes('recordBoughtoutPayment')){
                     request.body.paid_by = decoded.userId
+                }else if(request?.route?.path?.includes('createPayment') || request?.route?.path?.includes('createReceipt')){
+                    request.body.paid_by = decoded.userId
+                }else if(request?.route?.path?.includes('createBudgetCap')){
+                    request.body.created_by = decoded.userId
                 }
                 return next.handle()
             }catch(err){

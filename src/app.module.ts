@@ -56,6 +56,10 @@ import { SupplierPaymentEntity } from './model/supplier_payment.entity';
 import { PurchaseOrderEntity } from './model/purchase_order.entity';
 import { InvoiceEntity } from './model/invoice.entity';
 import { CustomDashboardEntity } from './model/custom_dashboard.entity';
+import { FinanceCategoryEntity } from './model/finance_category.entity';
+import { FinanceBudgetCapEntity } from './model/finance_budget_cap.entity';
+import { FinanceTransactionEntity } from './model/finance_transaction.entity';
+import { FinanceModule } from './finance/finance.module';
 ConfigModule.forRoot()
 
 @Module({
@@ -77,7 +81,7 @@ ConfigModule.forRoot()
         PartMachineEntity, BoughtoutMachineEntity, AssemblyMachineSubEntity, AssemblyMachineMainEntity, AssemblyMachineSectionEntity,
         SparesQuotationEntity, EnquiryEntity, AttendanceEntity, LeaveRequestEntity, DeliveryChallanEntity,
         VendorPaymentEntity, VendorProcessInvoiceEntity, SupplierPaymentEntity, PurchaseOrderEntity, InvoiceEntity,
-        CustomDashboardEntity],
+        CustomDashboardEntity, FinanceCategoryEntity, FinanceBudgetCapEntity, FinanceTransactionEntity],
       synchronize: true,
     }),
     MulterModule.register({
@@ -86,7 +90,7 @@ ConfigModule.forRoot()
     ConfigModule.forRoot({
       isGlobal:true
     }),
-    AdminModule, AuthModule, MachineModule, 
-    UserModule, QuotationModule, OrderModule, AssemblyModule]
+    AdminModule, AuthModule, MachineModule,
+    UserModule, QuotationModule, OrderModule, AssemblyModule, FinanceModule]
 })
 export class AppModule {}

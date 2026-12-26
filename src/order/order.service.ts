@@ -30,6 +30,7 @@ import { InvoiceEntity } from 'src/model/invoice.entity';
 import { Repository } from 'typeorm';
 import { template_head } from 'src/common/constants';
 import { amountToWordsIndian } from 'src/common/utils';
+import { FinanceService } from 'src/finance/finance.service';
 
 @Injectable()
 export class OrderService {
@@ -57,6 +58,7 @@ export class OrderService {
         @InjectRepository(SupplierPaymentEntity) private supplierPaymentRepo: Repository<SupplierPaymentEntity>,
         @InjectRepository(PurchaseOrderEntity) private purchaseOrderRepo: Repository<PurchaseOrderEntity>,
         @InjectRepository(InvoiceEntity) private invoiceRepo: Repository<InvoiceEntity>,
+        private financeService: FinanceService,
     ) { }
 
     async getOrdersList(pagination: Pagination) {
@@ -834,7 +836,7 @@ export class OrderService {
         }
 
         if (Number(dto.paid_amount) > 0) {
-            await this.supplierPaymentRepo.save({
+            const savedSupplierPayment = await this.supplierPaymentRepo.save({
                 supplier_id: bo.supplier_id,
                 order_id: bo.order_id,
                 machine_id: bo.machine_id,
@@ -844,6 +846,21 @@ export class OrderService {
                 mode: dto.mode,
                 remarks: dto.remarks,
                 paid_by: dto.paid_by
+            })
+
+            await this.financeService.recordAutoTransaction({
+                transaction_type: 'Pay',
+                amount: Number(dto.paid_amount),
+                mode: dto.mode,
+                remarks: dto.remarks,
+                payee_type: 'supplier',
+                payee_id: bo.supplier_id,
+                payee_name: bo.supplier_name,
+                order_id: bo.order_id,
+                machine_id: bo.machine_id,
+                paid_by: dto.paid_by,
+                supplier_payment_id: savedSupplierPayment.id,
+                default_category_name: 'Supplier Payment'
             })
         }
 
@@ -1918,7 +1935,7 @@ export class OrderService {
         }
 
         if (Number(dto.paid_amount) > 0) {
-            await this.vendorPaymentRepo.save({
+            const savedVendorPayment = await this.vendorPaymentRepo.save({
                 vendor_id: productionPart.vendor_id,
                 order_id: productionPart.order_id,
                 machine_id: productionPart.machine_id,
@@ -1928,6 +1945,21 @@ export class OrderService {
                 mode: dto.mode,
                 remarks: dto.remarks,
                 paid_by: dto.paid_by
+            })
+
+            await this.financeService.recordAutoTransaction({
+                transaction_type: 'Pay',
+                amount: Number(dto.paid_amount),
+                mode: dto.mode,
+                remarks: dto.remarks,
+                payee_type: 'vendor',
+                payee_id: productionPart.vendor_id,
+                payee_name: productionPart.vendor_name,
+                order_id: productionPart.order_id,
+                machine_id: productionPart.machine_id,
+                paid_by: dto.paid_by,
+                vendor_payment_id: savedVendorPayment.id,
+                default_category_name: 'Vendor Payment'
             })
         }
 

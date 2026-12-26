@@ -32,6 +32,7 @@ import { VendorProcessInvoiceEntity } from "src/model/vendor_process_invoice.ent
 import { SupplierPaymentEntity } from "src/model/supplier_payment.entity";
 import { PurchaseOrderEntity } from "src/model/purchase_order.entity";
 import { InvoiceEntity } from "src/model/invoice.entity";
+import { FinanceModule } from "src/finance/finance.module";
 
 @Module({
     imports: [TypeOrmModule.forFeature([
@@ -42,7 +43,7 @@ import { InvoiceEntity } from "src/model/invoice.entity";
       VendorEntity, MachineEntity, CustomerEntity, OrderConfirmationEntity,
       AssemblyMachineSubEntity, AssemblyMachineMainEntity, AssemblyMachineSectionEntity,
       DeliveryChallanEntity, VendorPaymentEntity, VendorProcessInvoiceEntity,
-      SupplierEntity, SupplierPaymentEntity, PurchaseOrderEntity, InvoiceEntity])],
+      SupplierEntity, SupplierPaymentEntity, PurchaseOrderEntity, InvoiceEntity]), FinanceModule],
     controllers: [OrderController],
     providers: [OrderService]
   })
