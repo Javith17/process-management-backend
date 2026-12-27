@@ -25,14 +25,15 @@ import { QuotationService } from "./quotation.service";
 import { ProductionMachineHistoryEntity } from "src/model/production_machine_history.entity";
 import { SparesQuotationEntity } from "src/model/spares_quotation.entity";
 import { MainAssemblyEntity } from "src/model/main_assembly.entity";
+import { FinanceModule } from "src/finance/finance.module";
 
 @Module({
-    imports: [TypeOrmModule.forFeature([MachineQuotationEntity, MachineEntity, CustomerEntity, 
+    imports: [TypeOrmModule.forFeature([MachineQuotationEntity, MachineEntity, CustomerEntity,
       UserEntity, OrderConfirmationEntity, SectionAssemblyEntity,SubAssemblyEntity, ProductionMachinePartEntity,
       PartProcessEntity, PartEntity, VendorQuotationEntity, VendorEntity, PartProcessVendorEntity,
       SupplierEntity, BoughtOutEntity, SupplierQuotationEntity, BoughtOutSuppliertEntity,
       ProductionMachineBoughtoutEntity, ProductionMachineHistoryEntity, SparesQuotationEntity,
-      MainAssemblyEntity ])],
+      MainAssemblyEntity ]), FinanceModule],
     controllers: [QuotationController],
     providers: [QuotationService],
     exports: [QuotationService]

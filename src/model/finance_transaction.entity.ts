@@ -56,4 +56,9 @@ export abstract class FinanceTransactionEntity extends BaseEntity {
 
     @Column({ nullable: true })
     supplier_payment_id: string;
+
+    // Classification tag only - no computed tax split. Drives the "With Tax
+    // Paid" / "Without Tax Paid" cards on the finance dashboard.
+    @Column({ default: true })
+    with_tax: boolean;
 }

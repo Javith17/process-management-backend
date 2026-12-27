@@ -466,4 +466,8 @@ export class VendorPaymentDto {
 
     @IsString()
     paid_by: UUID;
+
+    @IsBoolean()
+    @IsOptional()
+    with_tax?: boolean;
 }

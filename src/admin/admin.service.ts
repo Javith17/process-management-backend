@@ -590,31 +590,40 @@ export class AdminService {
     }
 
     async makeVendorPayment(vendorPaymentDto: VendorPaymentDto) {
-        const vendor = await this.vendorRepository.findOne({ where: { id: vendorPaymentDto.vendor_id } })
-        if (!vendor) {
-            throw new HttpException("Vendor not found", HttpStatus.NOT_FOUND)
-        }
+        return this.vendorRepository.manager.transaction(async (manager) => {
+            const vendorRepo = manager.getRepository(VendorEntity)
+            const vendorPaymentRepo = manager.getRepository(VendorPaymentEntity)
 
-        const remainingPending = Math.max(0, (Number(vendor.pending_payment) || 0) - Number(vendorPaymentDto.paid_amount))
+            const vendor = await vendorRepo.findOne({ where: { id: vendorPaymentDto.vendor_id } })
+            if (!vendor) {
+                throw new HttpException("Vendor not found", HttpStatus.NOT_FOUND)
+            }
 
-        await this.vendorRepository.createQueryBuilder()
-            .update(VendorEntity)
-            .set({ pending_payment: String(remainingPending) })
-            .where('id = :id', { id: vendor.id })
-            .execute()
+            if (!(Number(vendorPaymentDto.paid_amount) > 0)) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: 'Payment amount must be greater than zero' }, HttpStatus.BAD_REQUEST)
+            }
 
-        if (Number(vendorPaymentDto.paid_amount) > 0) {
-            const savedVendorPayment = await this.vendorPaymentRepo.save({
+            const pendingBefore = Number(vendor.pending_payment) || 0
+            if (pendingBefore <= 0) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: 'This vendor has no pending payment.' }, HttpStatus.BAD_REQUEST)
+            }
+            if (Number(vendorPaymentDto.paid_amount) > pendingBefore) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: `Payment of ${vendorPaymentDto.paid_amount} exceeds the pending payment of ${pendingBefore}.` }, HttpStatus.BAD_REQUEST)
+            }
+
+            const savedVendorPayment = await vendorPaymentRepo.save({
                 vendor_id: vendorPaymentDto.vendor_id,
                 paid_amount: String(vendorPaymentDto.paid_amount),
                 mode: vendorPaymentDto.mode,
                 remarks: vendorPaymentDto.remarks,
-                paid_by: vendorPaymentDto.paid_by
+                paid_by: vendorPaymentDto.paid_by,
+                with_tax: vendorPaymentDto.with_tax ?? true
             })
 
             await this.financeService.recordAutoTransaction({
                 transaction_type: 'Pay',
                 amount: Number(vendorPaymentDto.paid_amount),
+                with_tax: vendorPaymentDto.with_tax ?? true,
                 mode: vendorPaymentDto.mode,
                 remarks: vendorPaymentDto.remarks,
                 payee_type: 'vendor',
@@ -623,10 +632,12 @@ export class AdminService {
                 paid_by: vendorPaymentDto.paid_by,
                 vendor_payment_id: savedVendorPayment.id,
                 default_category_name: 'Vendor Payment'
-            })
-        }
+            }, manager)
 
-        return { message: 'Vendor payment recorded successfully' }
+            await this.financeService.recalcVendorPendingPayment(vendor.id, manager)
+
+            return { message: 'Vendor payment recorded successfully' }
+        })
     }
 
     async createNewSupplier(supplierDto: CreateSupplier) {

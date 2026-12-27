@@ -29,4 +29,7 @@ export abstract class SupplierPaymentEntity extends BaseEntity{
 
     @Column({ nullable: true })
     paid_by:string;
+
+    @Column({ nullable: true, default: true })
+    with_tax: boolean;
 }

@@ -1,4 +1,4 @@
-import { IsDateString, IsNotEmpty, IsNumber, IsOptional, IsString, IsUUID } from "class-validator";
+import { IsBoolean, IsDateString, IsNotEmpty, IsNumber, IsOptional, IsString, IsUUID } from "class-validator";
 import { UUID } from "crypto";
 import { Pagination } from "./pagination.dto";
 
@@ -10,41 +10,13 @@ export class CreateFinanceCategoryDto {
     @IsString()
     @IsOptional()
     type?: string; // 'Payment' | 'Receipt' | 'Both'
+
+    @IsBoolean()
+    @IsOptional()
+    with_tax?: boolean;
 }
 
 export class UpdateFinanceCategoryDto extends CreateFinanceCategoryDto {
-    @IsUUID()
-    @IsNotEmpty()
-    id: string;
-}
-
-export class CreateBudgetCapDto {
-    @IsString()
-    @IsNotEmpty()
-    label: string;
-
-    @IsNumber()
-    @IsNotEmpty()
-    cap_amount: number;
-
-    @IsDateString()
-    @IsNotEmpty()
-    from_date: string;
-
-    @IsDateString()
-    @IsNotEmpty()
-    to_date: string;
-
-    @IsString()
-    @IsOptional()
-    remarks?: string;
-
-    @IsString()
-    @IsOptional()
-    created_by?: string;
-}
-
-export class UpdateBudgetCapDto extends CreateBudgetCapDto {
     @IsUUID()
     @IsNotEmpty()
     id: string;
@@ -59,6 +31,10 @@ export class CreatePaymentDto {
     @IsNotEmpty()
     amount: number;
 
+    @IsBoolean()
+    @IsNotEmpty()
+    with_tax: boolean;
+
     @IsString()
     @IsOptional()
     payee_type?: string; // 'vendor' | 'supplier'
@@ -66,36 +42,6 @@ export class CreatePaymentDto {
     @IsString()
     @IsOptional()
     payee_id?: string;
-
-    @IsString()
-    @IsOptional()
-    order_id?: string;
-
-    @IsString()
-    @IsOptional()
-    customer_id?: string;
-
-    @IsString()
-    @IsNotEmpty()
-    mode: string;
-
-    @IsString()
-    @IsOptional()
-    remarks?: string;
-
-    @IsString()
-    @IsOptional()
-    paid_by?: string;
-}
-
-export class CreateReceiptDto {
-    @IsUUID()
-    @IsNotEmpty()
-    category_id: string;
-
-    @IsNumber()
-    @IsNotEmpty()
-    amount: number;
 
     @IsString()
     @IsOptional()
@@ -150,4 +96,5 @@ export interface RecordAutoTransactionParams {
     vendor_payment_id?: string;
     supplier_payment_id?: string;
     default_category_name: string;
+    with_tax?: boolean;
 }

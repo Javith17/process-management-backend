@@ -11,4 +11,9 @@ export abstract class FinanceCategoryEntity extends BaseEntity {
 
     @Column({ default: false })
     is_system: boolean;
+
+    // Default tax classification for this category - pre-fills the radio on
+    // payment entry forms, but the actual transaction/payment can override it.
+    @Column({ default: true })
+    with_tax: boolean;
 }

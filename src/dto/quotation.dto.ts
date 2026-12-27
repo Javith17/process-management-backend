@@ -1,4 +1,4 @@
-import { IsArray, IsDateString, IsNotEmpty, IsNumber, IsOptional, IsString } from "class-validator";
+import { IsArray, IsBoolean, IsDateString, IsNotEmpty, IsNumber, IsOptional, IsString } from "class-validator";
 import { UUID } from "crypto";
 
 export class CreateMachineQuotationDto {
@@ -294,6 +294,10 @@ export class UpdateBoughtoutPaymentDto {
 
     @IsString()
     created_by: UUID;
+
+    @IsBoolean()
+    @IsOptional()
+    with_tax?: boolean;
 }
 
 export class RecordSupplierPaymentDto {
@@ -315,6 +319,10 @@ export class RecordSupplierPaymentDto {
 
     @IsString()
     paid_by: UUID;
+
+    @IsBoolean()
+    @IsOptional()
+    with_tax?: boolean;
 }
 
 export class ReviseMachineQuotationDto {
@@ -554,6 +562,10 @@ export class RecordVendorProcessPaymentDto {
 
     @IsString()
     paid_by: UUID;
+
+    @IsBoolean()
+    @IsOptional()
+    with_tax?: boolean;
 }
 
 export class UploadVendorInvoiceDto {

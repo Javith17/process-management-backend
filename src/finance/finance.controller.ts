@@ -4,8 +4,8 @@ import { AuthInterceptor } from 'src/auth/middleware/interceptor.middleware';
 import { DeleteByIdDto } from 'src/dto/admin.dto';
 import { Pagination } from 'src/dto/pagination.dto';
 import {
-    CreateBudgetCapDto, CreateFinanceCategoryDto, CreatePaymentDto, CreateReceiptDto,
-    FinanceTransactionFilterDto, UpdateBudgetCapDto, UpdateFinanceCategoryDto
+    CreateFinanceCategoryDto, CreatePaymentDto,
+    FinanceTransactionFilterDto, UpdateFinanceCategoryDto
 } from 'src/dto/finance.dto';
 import { FinanceService } from './finance.service';
 
@@ -35,39 +35,9 @@ export class FinanceController {
         return this.financeService.deleteCategory(dto)
     }
 
-    @Post('/createBudgetCap')
-    createBudgetCap(@Body() dto: CreateBudgetCapDto) {
-        return this.financeService.createBudgetCap(dto)
-    }
-
-    @Post('/updateBudgetCap')
-    updateBudgetCap(@Body() dto: UpdateBudgetCapDto) {
-        return this.financeService.updateBudgetCap(dto)
-    }
-
-    @Get('/budgetCapList')
-    getBudgetCapList(@Query() pagination: Pagination) {
-        return this.financeService.getBudgetCapList(pagination)
-    }
-
-    @Get('/activeBudgetCap')
-    getActiveBudgetCap() {
-        return this.financeService.getActiveBudgetCap()
-    }
-
-    @Post('/deleteBudgetCap')
-    deleteBudgetCap(@Body() dto: DeleteByIdDto) {
-        return this.financeService.deleteBudgetCap(dto)
-    }
-
     @Post('/createPayment')
     createPayment(@Body() dto: CreatePaymentDto) {
         return this.financeService.createPayment(dto)
-    }
-
-    @Post('/createReceipt')
-    createReceipt(@Body() dto: CreateReceiptDto) {
-        return this.financeService.createReceipt(dto)
     }
 
     @Get('/transactionList')

@@ -26,11 +26,13 @@ import { SupplierQuotationEntity } from 'src/model/supplier_quotation.entity';
 import { UserEntity } from 'src/model/user.entity';
 import { VendorEntity } from 'src/model/vendor.entity';
 import { VendorQuotationEntity } from 'src/model/vendor_quotation.entity';
+import { FinanceService } from 'src/finance/finance.service';
 import { Repository } from 'typeorm';
 
 @Injectable()
 export class QuotationService {
     constructor(
+        private financeService: FinanceService,
         @InjectRepository(MachineQuotationEntity) private machineQuotationRepository: Repository<MachineQuotationEntity>,
         @InjectRepository(MachineEntity) private machineRepository: Repository<MachineEntity>,
         @InjectRepository(CustomerEntity) private customerRepository: Repository<CustomerEntity>,
@@ -563,6 +565,7 @@ export class QuotationService {
 
                     if (approveDto.status.includes('Approved')) {
                         await this.addOrderConfirmation(approvedQuotation)
+                        await this.financeService.addToBudgetCap(Number(approvedQuotation.approved_cost) || 0)
                     }
                 }
                 return { message: `Quotation ${approveDto.status} successfully` }
@@ -610,8 +613,9 @@ export class QuotationService {
 
                     if (approveDto.status.includes('Approved')) {
                         await this.addSparesOrderConfirmation(approvedQuotation)
+                        await this.financeService.addToBudgetCap(Number(approvedQuotation.approved_cost) || 0)
                     }
-                
+
 
                 return { message: `Quotation ${approveDto.status} successfully` }
             } else {

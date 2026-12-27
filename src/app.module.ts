@@ -60,6 +60,7 @@ import { FinanceCategoryEntity } from './model/finance_category.entity';
 import { FinanceBudgetCapEntity } from './model/finance_budget_cap.entity';
 import { FinanceTransactionEntity } from './model/finance_transaction.entity';
 import { FinanceModule } from './finance/finance.module';
+import { ChatModule } from './chat/chat.module';
 ConfigModule.forRoot()
 
 @Module({
@@ -91,6 +92,6 @@ ConfigModule.forRoot()
       isGlobal:true
     }),
     AdminModule, AuthModule, MachineModule,
-    UserModule, QuotationModule, OrderModule, AssemblyModule, FinanceModule]
+    UserModule, QuotationModule, OrderModule, AssemblyModule, FinanceModule, ChatModule]
 })
 export class AppModule {}

@@ -137,6 +137,16 @@ export class OrderService {
             changed_by: updateProductionMachinePart.created_by
         })
 
+        // Recalculated (not incremented) so a reassignment to a different
+        // vendor - or editing the cost after it was already counted - can't
+        // double-count debt the way a plain "+= cost" would.
+        if (currentObj.vendor_id && currentObj.vendor_id !== updateProductionMachinePart.vendor_id) {
+            await this.financeService.recalcVendorPendingPayment(currentObj.vendor_id)
+        }
+        if (updateProductionMachinePart.vendor_id) {
+            await this.financeService.recalcVendorPendingPayment(updateProductionMachinePart.vendor_id)
+        }
+
         return { message: 'Vendor added successfully' }
     }
 
@@ -706,15 +716,14 @@ export class OrderService {
             .returning('*')
             .execute()
 
+        // Recalculated (not incremented) so re-assigning a supplier or
+        // editing the cost on a line that's already been counted can't
+        // double-add debt the way a plain "+= cost" would.
+        if (currentObj.supplier_id && currentObj.supplier_id !== updateProductionMachineBO.supplier_id) {
+            await this.financeService.recalcSupplierPendingPayment(currentObj.supplier_id)
+        }
         if (updateProductionMachineBO.supplier_id) {
-            const supplier = await this.supplierRepository.findOne({ where: { id: updateProductionMachineBO.supplier_id } })
-            if (supplier) {
-                await this.supplierRepository.createQueryBuilder()
-                    .update(SupplierEntity)
-                    .set({ pending_payment: String((Number(supplier.pending_payment) || 0) + (Number(updateProductionMachineBO.cost) || 0)) })
-                    .where('id = :id', { id: supplier.id })
-                    .execute()
-            }
+            await this.financeService.recalcSupplierPendingPayment(updateProductionMachineBO.supplier_id)
         }
 
         await this.historyRepo.save({
@@ -773,70 +782,63 @@ export class OrderService {
         return { list, count }
     }
 
+    // Legacy endpoint - used to only flip `status` and drop paid_amount into a
+    // free-text history blob, with no entry in supplier_payments or
+    // finance_transaction at all (a payment could be marked "done" with zero
+    // trace in the finance ledger). Now delegates to the same validated,
+    // finance-logged pipeline as recordBoughtoutPayment. The incoming
+    // `status` is no longer trusted directly - status is derived from the
+    // actual payment balance instead.
     async updateBoughtoutPayment(updateBoughtoutPaymentDto: UpdateBoughtoutPaymentDto) {
-        const currentObj = await this.productionMachineBoughtoutRepo.findOne({ where: { id: updateBoughtoutPaymentDto.production_part_id } })
-        await this.productionMachineBoughtoutRepo.createQueryBuilder()
-            .update(ProductionMachineBoughtoutEntity)
-            .set({
-                status: updateBoughtoutPaymentDto.status
-            })
-            .where('id=:id', { id: updateBoughtoutPaymentDto.production_part_id })
-            .returning('*')
-            .execute()
-
-        await this.historyRepo.save({
-            parent_id: updateBoughtoutPaymentDto.production_part_id,
-            type: 'Boughtout',
-            type_id: currentObj.bought_out_id,
-            type_name: currentObj.bought_out_name,
-            data: { action: 'Payment done', paid_amount: updateBoughtoutPaymentDto.paid_amount },
+        return this.recordBoughtoutPayment({
+            production_boughtout_id: updateBoughtoutPaymentDto.production_part_id,
+            paid_amount: Number(updateBoughtoutPaymentDto.paid_amount),
             remarks: updateBoughtoutPaymentDto.remarks,
-            from_status: currentObj.status,
-            to_status: updateBoughtoutPaymentDto.status,
-            order: currentObj.order,
-            changed_by: updateBoughtoutPaymentDto.created_by
-        })
-
-        return { message: 'Payment status updated successfully' }
+            paid_by: updateBoughtoutPaymentDto.created_by,
+            with_tax: updateBoughtoutPaymentDto.with_tax,
+        } as RecordSupplierPaymentDto)
     }
 
     async recordBoughtoutPayment(dto: RecordSupplierPaymentDto) {
-        const bo = await this.productionMachineBoughtoutRepo.findOne({ where: { id: dto.production_boughtout_id } })
-        if (!bo) {
-            throw new HttpException({
-                status: HttpStatus.NOT_FOUND,
-                error: 'Boughtout not found'
-            }, HttpStatus.NOT_FOUND)
-        }
+        return this.productionMachineBoughtoutRepo.manager.transaction(async (manager) => {
+            const boughtoutRepo = manager.getRepository(ProductionMachineBoughtoutEntity)
+            const supplierPaymentRepo = manager.getRepository(SupplierPaymentEntity)
+            const historyRepo = manager.getRepository(ProductionMachineHistoryEntity)
 
-        const totalCost = Number(bo.cost) || 0
-        const newPaidAmount = (Number(bo.paid_amount) || 0) + Number(dto.paid_amount)
-        const balance = Math.max(0, totalCost - newPaidAmount)
-        const newStatus = balance <= 0 ? 'In-Progress' : bo.status
-
-        await this.productionMachineBoughtoutRepo.createQueryBuilder()
-            .update(ProductionMachineBoughtoutEntity)
-            .set({
-                paid_amount: String(newPaidAmount),
-                status: newStatus
-            })
-            .where('id=:id', { id: bo.id })
-            .execute()
-
-        if (bo.supplier_id) {
-            const supplier = await this.supplierRepository.findOne({ where: { id: bo.supplier_id as UUID } })
-            if (supplier) {
-                const remainingPending = Math.max(0, (Number(supplier.pending_payment) || 0) - Number(dto.paid_amount))
-                await this.supplierRepository.createQueryBuilder()
-                    .update(SupplierEntity)
-                    .set({ pending_payment: String(remainingPending) })
-                    .where('id = :id', { id: supplier.id })
-                    .execute()
+            const bo = await boughtoutRepo.findOne({ where: { id: dto.production_boughtout_id } })
+            if (!bo) {
+                throw new HttpException({
+                    status: HttpStatus.NOT_FOUND,
+                    error: 'Boughtout not found'
+                }, HttpStatus.NOT_FOUND)
             }
-        }
 
-        if (Number(dto.paid_amount) > 0) {
-            const savedSupplierPayment = await this.supplierPaymentRepo.save({
+            if (!(Number(dto.paid_amount) > 0)) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: 'Payment amount must be greater than zero' }, HttpStatus.BAD_REQUEST)
+            }
+
+            // Derived from the actual payment ledger rather than trusting the
+            // cached bo.paid_amount column, so this self-heals even if an old
+            // bug (or the now-fixed updateBoughtoutPayment) ever left it stale.
+            const priorPayments = await supplierPaymentRepo.find({ where: { production_boughtout_id: bo.id, is_active: true } })
+            const priorPaid = priorPayments.reduce((sum, p) => sum + (Number(p.paid_amount) || 0), 0)
+            const totalCost = Number(bo.cost) || 0
+            const remainingBefore = Math.max(0, totalCost - priorPaid)
+
+            if (remainingBefore <= 0) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: 'This boughtout item is already fully paid.' }, HttpStatus.BAD_REQUEST)
+            }
+            if (Number(dto.paid_amount) > remainingBefore) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: `Payment of ${dto.paid_amount} exceeds the remaining balance of ${remainingBefore}.` }, HttpStatus.BAD_REQUEST)
+            }
+
+            const newPaidAmount = priorPaid + Number(dto.paid_amount)
+            const balance = Math.max(0, totalCost - newPaidAmount)
+            const newStatus = balance <= 0 ? 'In-Progress' : bo.status
+
+            await boughtoutRepo.update(bo.id, { paid_amount: String(newPaidAmount), status: newStatus })
+
+            const savedSupplierPayment = await supplierPaymentRepo.save({
                 supplier_id: bo.supplier_id,
                 order_id: bo.order_id,
                 machine_id: bo.machine_id,
@@ -845,39 +847,45 @@ export class OrderService {
                 paid_amount: String(dto.paid_amount),
                 mode: dto.mode,
                 remarks: dto.remarks,
-                paid_by: dto.paid_by
-            })
-
-            await this.financeService.recordAutoTransaction({
-                transaction_type: 'Pay',
-                amount: Number(dto.paid_amount),
-                mode: dto.mode,
-                remarks: dto.remarks,
-                payee_type: 'supplier',
-                payee_id: bo.supplier_id,
-                payee_name: bo.supplier_name,
-                order_id: bo.order_id,
-                machine_id: bo.machine_id,
                 paid_by: dto.paid_by,
-                supplier_payment_id: savedSupplierPayment.id,
-                default_category_name: 'Supplier Payment'
+                with_tax: dto.with_tax ?? true
             })
-        }
 
-        await this.historyRepo.save({
-            parent_id: bo.id,
-            type: 'Boughtout',
-            type_id: bo.bought_out_id,
-            type_name: bo.bought_out_name,
-            data: { action: 'Payment recorded', paid_amount: dto.paid_amount, balance },
-            remarks: dto.remarks,
-            from_status: bo.status,
-            to_status: newStatus,
-            order: bo.order,
-            changed_by: dto.paid_by
+            if (bo.supplier_id) {
+                await this.financeService.recordAutoTransaction({
+                    transaction_type: 'Pay',
+                    amount: Number(dto.paid_amount),
+                    with_tax: dto.with_tax ?? true,
+                    mode: dto.mode,
+                    remarks: dto.remarks,
+                    payee_type: 'supplier',
+                    payee_id: bo.supplier_id,
+                    payee_name: bo.supplier_name,
+                    order_id: bo.order_id,
+                    machine_id: bo.machine_id,
+                    paid_by: dto.paid_by,
+                    supplier_payment_id: savedSupplierPayment.id,
+                    default_category_name: 'Supplier Payment'
+                }, manager)
+
+                await this.financeService.recalcSupplierPendingPayment(bo.supplier_id, manager)
+            }
+
+            await historyRepo.save({
+                parent_id: bo.id,
+                type: 'Boughtout',
+                type_id: bo.bought_out_id,
+                type_name: bo.bought_out_name,
+                data: { action: 'Payment recorded', paid_amount: dto.paid_amount, balance },
+                remarks: dto.remarks,
+                from_status: bo.status,
+                to_status: newStatus,
+                order: bo.order,
+                changed_by: dto.paid_by
+            })
+
+            return { message: 'Payment recorded successfully', balance }
         })
-
-        return { message: 'Payment recorded successfully', balance }
     }
 
     async deliveryPendingParts() {
@@ -1912,58 +1920,74 @@ export class OrderService {
     }
 
     async recordVendorProcessPayment(dto: RecordVendorProcessPaymentDto) {
-        const productionPart = await this.productionMachinePartRepo.findOne({ where: { id: dto.production_part_id } })
-        if (!productionPart) {
-            throw new HttpException({
-                status: HttpStatus.NOT_FOUND,
-                error: 'Production part not found'
-            }, HttpStatus.NOT_FOUND)
-        }
+        return this.productionMachinePartRepo.manager.transaction(async (manager) => {
+            const partRepo = manager.getRepository(ProductionMachinePartEntity)
+            const vendorPaymentRepo = manager.getRepository(VendorPaymentEntity)
 
-        const totalValue = Number(productionPart.cost) || 0
-        const remaining = Math.max(0, totalValue - Number(dto.paid_amount))
-
-        if (productionPart.vendor_id) {
-            const vendor = await this.vendorRepo.findOne({ where: { id: productionPart.vendor_id as UUID } })
-            if (vendor) {
-                await this.vendorRepo.createQueryBuilder()
-                    .update(VendorEntity)
-                    .set({ pending_payment: String((Number(vendor.pending_payment) || 0) + remaining) })
-                    .where('id = :id', { id: vendor.id })
-                    .execute()
+            const productionPart = await partRepo.findOne({ where: { id: dto.production_part_id } })
+            if (!productionPart) {
+                throw new HttpException({
+                    status: HttpStatus.NOT_FOUND,
+                    error: 'Production part not found'
+                }, HttpStatus.NOT_FOUND)
             }
-        }
 
-        if (Number(dto.paid_amount) > 0) {
-            const savedVendorPayment = await this.vendorPaymentRepo.save({
+            if (!(Number(dto.paid_amount) > 0)) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: 'Payment amount must be greater than zero' }, HttpStatus.BAD_REQUEST)
+            }
+
+            // Derived from the vendor_payments ledger (matched on the new
+            // production_part_id FK, not the ambiguous part_id) instead of the
+            // broken "always add remaining to pending_payment" math this used
+            // to do, which double-counted every repeated partial payment.
+            const priorPayments = await vendorPaymentRepo.find({ where: { production_part_id: productionPart.id, is_active: true } })
+            const priorPaid = priorPayments.reduce((sum, p) => sum + (Number(p.paid_amount) || 0), 0)
+            const totalValue = Number(productionPart.cost) || 0
+            const remainingBefore = Math.max(0, totalValue - priorPaid)
+
+            if (remainingBefore <= 0) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: 'This process is already fully paid.' }, HttpStatus.BAD_REQUEST)
+            }
+            if (Number(dto.paid_amount) > remainingBefore) {
+                throw new HttpException({ status: HttpStatus.BAD_REQUEST, error: `Payment of ${dto.paid_amount} exceeds the remaining balance of ${remainingBefore}.` }, HttpStatus.BAD_REQUEST)
+            }
+
+            const savedVendorPayment = await vendorPaymentRepo.save({
                 vendor_id: productionPart.vendor_id,
                 order_id: productionPart.order_id,
                 machine_id: productionPart.machine_id,
                 part_id: productionPart.part_id,
+                production_part_id: productionPart.id,
                 process: productionPart.process_name,
                 paid_amount: String(dto.paid_amount),
                 mode: dto.mode,
                 remarks: dto.remarks,
-                paid_by: dto.paid_by
-            })
-
-            await this.financeService.recordAutoTransaction({
-                transaction_type: 'Pay',
-                amount: Number(dto.paid_amount),
-                mode: dto.mode,
-                remarks: dto.remarks,
-                payee_type: 'vendor',
-                payee_id: productionPart.vendor_id,
-                payee_name: productionPart.vendor_name,
-                order_id: productionPart.order_id,
-                machine_id: productionPart.machine_id,
                 paid_by: dto.paid_by,
-                vendor_payment_id: savedVendorPayment.id,
-                default_category_name: 'Vendor Payment'
+                with_tax: dto.with_tax ?? true
             })
-        }
 
-        return { message: 'Vendor payment recorded successfully' }
+            if (productionPart.vendor_id) {
+                await this.financeService.recordAutoTransaction({
+                    transaction_type: 'Pay',
+                    amount: Number(dto.paid_amount),
+                    with_tax: dto.with_tax ?? true,
+                    mode: dto.mode,
+                    remarks: dto.remarks,
+                    payee_type: 'vendor',
+                    payee_id: productionPart.vendor_id,
+                    payee_name: productionPart.vendor_name,
+                    order_id: productionPart.order_id,
+                    machine_id: productionPart.machine_id,
+                    paid_by: dto.paid_by,
+                    vendor_payment_id: savedVendorPayment.id,
+                    default_category_name: 'Vendor Payment'
+                }, manager)
+
+                await this.financeService.recalcVendorPendingPayment(productionPart.vendor_id, manager)
+            }
+
+            return { message: 'Vendor payment recorded successfully' }
+        })
     }
 
     async uploadVendorInvoice(file: Express.Multer.File, dto: UploadVendorInvoiceDto) {

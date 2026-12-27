@@ -1,0 +1,2549 @@
+# MCP Toolbox tools for the Confident Engineering process-management database.
+# Every query is read-only. Run setup_chatbot_ro.sql once before first use.
+# Connection values come from environment variables. Keep them in chatbot/.env.chatbot, NOT in the
+# backend .env: the backend needs its own read-write user under these same names.
+# Toolsets (orders, inventory, sales, purchase, finance, hr) are at the bottom: each is served
+# at /mcp/<toolset>, so your backend can give each user role only the areas it may see.
+kind: source
+name: process-mgmt-db
+type: postgres
+host: localhost
+port: 5432
+database: process_mgnt_2
+user: chatbot_ro
+password: read_only_process_mgnt
+---
+# ===================== ORDERS =====================
+kind: tool
+name: dashboard-summary
+type: postgres-sql
+source: process-mgmt-db
+description: "Overall counts: active vendors, customers and machines, plus orders by stage. Same rules as the app dashboard: pending means In-Progress or Assembly Completed. Orders still at Initiated are counted separately."
+statement: |
+  SELECT (SELECT COUNT(*) FROM vendors WHERE is_active) AS vendors,
+         (SELECT COUNT(*) FROM customers WHERE is_active) AS customers,
+         (SELECT COUNT(*) FROM machines WHERE is_active) AS machines,
+         COUNT(*) FILTER (WHERE status IN ('In-Progress', 'Assembly Completed')) AS pending_orders,
+         COUNT(*) FILTER (WHERE status = 'Initiated') AS initiated_orders,
+         COUNT(*) FILTER (WHERE status = 'Order Closed') AS completed_orders
+  FROM order_confirmation
+---
+kind: tool
+name: list-orders
+type: postgres-sql
+source: process-mgmt-db
+description: "Lists orders with customer, machine, status and approved cost, newest first. Use for questions about orders in general or to find an order number."
+parameters:
+  - name: status
+    type: string
+    description: "Order status: Initiated, In-Progress, Assembly Completed or Order Closed. Use \"open\" for every order not yet closed. Empty for all."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a customer name, machine name or order number. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, c.customer_name, o.machine_name, o.order_type, o.status,
+         COALESCE(q.qty, sq.qty) AS qty,
+         chatbot.num(COALESCE(q.approved_cost, sq.approved_cost))::float8 AS approved_cost,
+         o.invoice_no, to_char(o.created_at, 'YYYY-MM-DD') AS order_date,
+         COUNT(*) OVER () AS total_matches
+  FROM order_confirmation o
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN customers c ON c.id = o.customer_id
+  WHERE o.status IS NOT NULL
+    AND ($1::text = '' OR LOWER(o.status) = LOWER($1) OR (LOWER($1) = 'open' AND o.status <> 'Order Closed'))
+    AND ($2::text = '' OR c.customer_name ILIKE '%' || $2 || '%' OR o.machine_name ILIKE '%' || $2 || '%'
+         OR COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $2 || '%')
+    AND ($3::text = '' OR o.created_at >= NULLIF($3, '')::date)
+    AND ($4::text = '' OR o.created_at < NULLIF($4, '')::date + 1)
+  ORDER BY o.created_at DESC
+  LIMIT LEAST(GREATEST($5::int, 1), 200)
+---
+kind: tool
+name: get-order-progress
+type: postgres-sql
+source: process-mgmt-db
+description: "Progress of one order: how many part processes, boughtout items and assembly items are at each status."
+parameters:
+  - name: order_no
+    type: string
+    description: "Order number, which is the quotation number, e.g. MC-1778140758513 or SP-1778140758513. Orders without a quotation show as ORD- plus 8 characters. Part of the number is enough. Use list-orders first if you only know the customer or machine."
+statement: |
+  WITH ord AS (
+    SELECT o.id, COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, c.customer_name, o.machine_name, o.status
+    FROM order_confirmation o
+    LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+    LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+    LEFT JOIN customers c ON c.id = o.customer_id
+    WHERE $1::text <> '' AND COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%'
+  ),
+  items AS (
+    SELECT order_id, 'part process' AS item_type, status FROM production_machine_part
+    UNION ALL SELECT order_id, 'boughtout', status FROM production_machine_boughtout
+    UNION ALL SELECT order_id, 'sub assembly item', status FROM assembly_machine_sub
+    UNION ALL SELECT order_id, 'main assembly item', status FROM assembly_machine_main
+    UNION ALL SELECT order_id, 'section assembly item', status FROM assembly_machine_section
+  )
+  SELECT ord.order_no, ord.customer_name, ord.machine_name, ord.status AS order_status,
+         i.item_type, COALESCE(i.status, 'Not started') AS item_status, COUNT(i.order_id) AS item_count
+  FROM ord LEFT JOIN items i ON i.order_id = ord.id
+  GROUP BY 1, 2, 3, 4, 5, 6
+  ORDER BY 1, 5, 6
+  LIMIT 200
+---
+kind: tool
+name: list-order-parts
+type: postgres-sql
+source: process-mgmt-db
+description: "Parts of one order. There is one row per manufacturing process, so a part with three processes appears three times: never add up order_qty across rows of the same part. cost is the total for that process."
+parameters:
+  - name: order_no
+    type: string
+    description: "Order number, which is the quotation number, e.g. MC-1778140758513 or SP-1778140758513. Orders without a quotation show as ORD- plus 8 characters. Part of the number is enough. Use list-orders first if you only know the customer or machine."
+  - name: status
+    type: string
+    description: "Part of a status, e.g. Pending, Vendor In-Progress, In-Stores. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, pm.part_name, pm.part_code, pm.process_name, pm.vendor_name,
+         pm.status, chatbot.num(pm.required_qty)::float8 AS required_qty,
+         chatbot.num(pm.order_qty)::float8 AS order_qty, chatbot.num(pm.cost)::float8 AS cost,
+         chatbot.dt(pm.delivery_date)::text AS delivery_date, pm.challan_no,
+         COUNT(*) OVER () AS total_matches
+  FROM production_machine_part pm
+  JOIN order_confirmation o ON o.id = pm.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE $1::text <> '' AND COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%'
+    AND ($2::text = '' OR pm.status ILIKE '%' || $2 || '%')
+  ORDER BY 1, pm.part_name, pm.process_name
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: list-order-boughtouts
+type: postgres-sql
+source: process-mgmt-db
+description: "Boughtout (purchased) items of one order with supplier, status, total cost, paid amount and balance."
+parameters:
+  - name: order_no
+    type: string
+    description: "Order number, which is the quotation number, e.g. MC-1778140758513 or SP-1778140758513. Orders without a quotation show as ORD- plus 8 characters. Part of the number is enough. Use list-orders first if you only know the customer or machine."
+  - name: status
+    type: string
+    description: "Part of a status, e.g. Pending, Payment Pending, In-Progress, In-Stores. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, bo.bought_out_name, bo.supplier_name, bo.status,
+         chatbot.num(bo.order_qty)::float8 AS order_qty, chatbot.num(bo.cost)::float8 AS cost,
+         COALESCE(chatbot.num(bo.paid_amount), 0)::float8 AS paid_amount,
+         GREATEST(chatbot.num(bo.cost) - COALESCE(chatbot.num(bo.paid_amount), 0), 0)::float8 AS balance,
+         chatbot.dt(bo.delivery_date)::text AS delivery_date, bo.po_no,
+         COUNT(*) OVER () AS total_matches
+  FROM production_machine_boughtout bo
+  JOIN order_confirmation o ON o.id = bo.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE $1::text <> '' AND COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%'
+    AND ($2::text = '' OR bo.status ILIKE '%' || $2 || '%')
+  ORDER BY 1, bo.bought_out_name
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: get-order-history
+type: postgres-sql
+source: process-mgmt-db
+description: "Timeline of what happened on one order: action, item, status change, who did it and when. Newest first."
+parameters:
+  - name: order_no
+    type: string
+    description: "Order number, which is the quotation number, e.g. MC-1778140758513 or SP-1778140758513. Orders without a quotation show as ORD- plus 8 characters. Part of the number is enough. Use list-orders first if you only know the customer or machine."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, to_char(h.created_at, 'YYYY-MM-DD HH24:MI') AS changed_at,
+         h.type AS item_type,
+         CASE WHEN h.type = 'Order' THEN o.machine_name ELSE h.type_name END AS item_name,
+         CASE WHEN h.data ->> 'action' LIKE '%rescheduled from%' THEN concat('Delivery rescheduled from ',
+           COALESCE(chatbot.dt(substring(h.data ->> 'action' FROM 'from (\S+) to '))::text, 'no date'), ' to ',
+           COALESCE(chatbot.dt(substring(h.data ->> 'action' FROM ' to (\S+)$'))::text, 'no date'))
+         ELSE h.data ->> 'action' END AS action, h.from_status, h.to_status,
+         u.emp_name AS changed_by, h.remarks, COUNT(*) OVER () AS total_matches
+  FROM production_machine_history h
+  -- some part and boughtout rows are saved without order_id, so find the order through the item
+  LEFT JOIN production_machine_part pm ON pm.id::text = h.parent_id
+  LEFT JOIN production_machine_boughtout bo ON bo.id::text = h.parent_id
+  JOIN order_confirmation o ON o.id = COALESCE(h.order_id, pm.order_id, bo.order_id)
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN users u ON u.id::text = h.changed_by
+  WHERE $1::text <> '' AND COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%'
+  ORDER BY h.created_at DESC
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-overdue-items
+type: postgres-sql
+source: process-mgmt-db
+description: "Parts at vendors and boughtouts from suppliers whose delivery date has passed and which have not been completed or received, on orders that are still open. Use for \"what is delayed / late / overdue\"."
+parameters:
+  - name: vendor_or_supplier
+    type: string
+    description: "Part of a vendor or supplier name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH items AS (
+    SELECT 'part' AS item_type, pm.order_id, pm.part_name AS item_name, pm.process_name,
+           pm.vendor_name AS vendor_or_supplier, pm.status, chatbot.dt(pm.delivery_date) AS due
+    FROM production_machine_part pm
+    WHERE COALESCE(pm.status, '') NOT IN ('Vendor process completed', 'In-Stores', 'Ready to Assemble', 'Assembly In-Progress', 'Assembly Completed')
+    UNION ALL
+    SELECT 'boughtout', bo.order_id, bo.bought_out_name, NULL, bo.supplier_name, bo.status, chatbot.dt(bo.delivery_date)
+    FROM production_machine_boughtout bo
+    WHERE COALESCE(bo.status, '') NOT IN ('In-Stores', 'Ready to Assemble', 'Assembly In-Progress', 'Assembly Completed')
+  )
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, c.customer_name, o.machine_name, i.item_type, i.item_name, i.process_name,
+         i.vendor_or_supplier, i.status, i.due::text AS delivery_date, CURRENT_DATE - i.due AS days_late,
+         COUNT(*) OVER () AS total_matches
+  FROM items i
+  JOIN order_confirmation o ON o.id = i.order_id AND o.status <> 'Order Closed'
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN customers c ON c.id = o.customer_id
+  WHERE i.due < CURRENT_DATE
+    AND ($1::text = '' OR i.vendor_or_supplier ILIKE '%' || $1 || '%')
+  ORDER BY i.due
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-upcoming-deliveries
+type: postgres-sql
+source: process-mgmt-db
+description: "Parts and boughtouts due for delivery from today up to a number of days ahead, on open orders."
+parameters:
+  - name: vendor_or_supplier
+    type: string
+    description: "Part of a vendor or supplier name. Empty for all."
+    default: ""
+  - name: days_ahead
+    type: integer
+    description: "Days to look ahead; 0 means only today."
+    default: 7
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH items AS (
+    SELECT 'part' AS item_type, pm.order_id, pm.part_name AS item_name, pm.process_name,
+           pm.vendor_name AS vendor_or_supplier, pm.status, chatbot.dt(pm.delivery_date) AS due
+    FROM production_machine_part pm
+    WHERE COALESCE(pm.status, '') NOT IN ('Vendor process completed', 'In-Stores', 'Ready to Assemble', 'Assembly In-Progress', 'Assembly Completed')
+    UNION ALL
+    SELECT 'boughtout', bo.order_id, bo.bought_out_name, NULL, bo.supplier_name, bo.status, chatbot.dt(bo.delivery_date)
+    FROM production_machine_boughtout bo
+    WHERE COALESCE(bo.status, '') NOT IN ('In-Stores', 'Ready to Assemble', 'Assembly In-Progress', 'Assembly Completed')
+  )
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, c.customer_name, o.machine_name, i.item_type, i.item_name, i.process_name,
+         i.vendor_or_supplier, i.status, i.due::text AS delivery_date, i.due - CURRENT_DATE AS days_left,
+         COUNT(*) OVER () AS total_matches
+  FROM items i
+  JOIN order_confirmation o ON o.id = i.order_id AND o.status <> 'Order Closed'
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN customers c ON c.id = o.customer_id
+  WHERE i.due BETWEEN CURRENT_DATE AND CURRENT_DATE + $2::int
+    AND ($1::text = '' OR i.vendor_or_supplier ILIKE '%' || $1 || '%')
+  ORDER BY i.due
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: list-parts-awaiting-receipt
+type: postgres-sql
+source: process-mgmt-db
+description: "Parts where every vendor process is finished but the part has not yet been received into stores."
+parameters:
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, o.machine_name, pm.part_name, pm.part_code,
+         MAX(chatbot.num(pm.order_qty))::float8 AS order_qty,
+         string_agg(DISTINCT pm.vendor_name, ', ') AS vendors,
+         COUNT(*) AS processes_completed, COUNT(*) OVER () AS total_matches
+  FROM production_machine_part pm
+  JOIN order_confirmation o ON o.id = pm.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  GROUP BY 1, 2, 3, 4, pm.order_id
+  HAVING bool_and(COALESCE(pm.status, '') = 'Vendor process completed')
+  ORDER BY 1, 3
+  LIMIT LEAST(GREATEST($1::int, 1), 200)
+---
+kind: tool
+name: list-items-ready-for-assembly
+type: postgres-sql
+source: process-mgmt-db
+description: "Parts and boughtouts that are in stores for an order and ready to be moved to assembly."
+parameters:
+  - name: order_no
+    type: string
+    description: "Order number or part of it. Empty for all orders."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH items AS (
+    SELECT 'part' AS item_type, order_id, part_name AS item_name, MAX(chatbot.num(required_qty)) AS required_qty
+    FROM production_machine_part GROUP BY order_id, part_name
+    HAVING bool_and(COALESCE(status, '') = 'In-Stores')
+    UNION ALL
+    SELECT 'boughtout', order_id, bought_out_name, chatbot.num(required_qty)
+    FROM production_machine_boughtout WHERE status = 'In-Stores'
+  )
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, o.machine_name, i.item_type, i.item_name,
+         i.required_qty::float8 AS required_qty, COUNT(*) OVER () AS total_matches
+  FROM items i
+  JOIN order_confirmation o ON o.id = i.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE $1::text = '' OR COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%'
+  ORDER BY 1, 3, 4
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: get-assembly-status
+type: postgres-sql
+source: process-mgmt-db
+description: "Assembly items of one order (sub, main and section assemblies) with status and who assembled them."
+parameters:
+  - name: order_no
+    type: string
+    description: "Order number, which is the quotation number, e.g. MC-1778140758513 or SP-1778140758513. Orders without a quotation show as ORD- plus 8 characters. Part of the number is enough. Use list-orders first if you only know the customer or machine."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH a AS (
+    SELECT 'sub assembly' AS level, order_id, sub_assembly_name AS assembly_name, part_name,
+           bought_out_name, NULL::text AS child_assembly, qty, status, assembled_by FROM assembly_machine_sub
+    UNION ALL
+    SELECT 'main assembly', order_id, main_assembly_name, part_name,
+           bought_out_name, sub_assembly_name, qty, status, assembled_by FROM assembly_machine_main
+    UNION ALL
+    SELECT 'section assembly', order_id, section_assembly_name, part_name,
+           bought_out_name, COALESCE(main_assembly_name, sub_assembly_name), qty, status, assembled_by FROM assembly_machine_section
+  )
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, a.level, a.assembly_name,
+         COALESCE(a.part_name, a.bought_out_name, a.child_assembly) AS item_name, a.qty,
+         COALESCE(a.status, 'Not started') AS status, u.emp_name AS assembled_by,
+         COUNT(*) OVER () AS total_matches
+  FROM a
+  JOIN order_confirmation o ON o.id = a.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN users u ON u.id = a.assembled_by
+  WHERE $1::text <> '' AND COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%'
+  ORDER BY 1, 2, 3, 4
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: get-order-details
+type: postgres-sql
+source: process-mgmt-db
+description: "Everything about one order in one row: customer and contact, machine, quotation, cost, status, specification, remarks and invoice."
+parameters:
+  - name: order_no
+    type: string
+    description: "Order number, which is the quotation number, e.g. MC-1778140758513 or SP-1778140758513. Orders without a quotation show as ORD- plus 8 characters. Part of the number is enough. Use list-orders first if you only know the customer or machine."
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, o.status, o.order_type, to_char(o.created_at, 'YYYY-MM-DD') AS order_date,
+         c.customer_name, c.customer_city, c.customer_mobile_no1 AS customer_mobile, o.machine_name, m.model_no,
+         COALESCE(q.qty, sq.qty) AS qty,
+         chatbot.num(COALESCE(q.initial_cost, sq.initial_cost))::float8 AS quoted_cost,
+         chatbot.num(COALESCE(q.approved_cost, sq.approved_cost))::float8 AS approved_cost,
+         COALESCE(q.quotation_date, sq.quotation_date)::date::text AS quotation_date,
+         u.emp_name AS follow_up_by, o.specification, o.remarks, o.invoice_no
+  FROM order_confirmation o
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN customers c ON c.id = o.customer_id
+  LEFT JOIN machines m ON m.id = o.machine_id
+  LEFT JOIN users u ON u.id = COALESCE(q.follow_up_user_id, sq.follow_up_user_id)
+  WHERE $1::text <> '' AND COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%'
+  LIMIT 20
+---
+kind: tool
+name: list-order-progress
+type: postgres-sql
+source: process-mgmt-db
+description: "One row per open order with percent complete for part processes, boughtouts and assembly. Use to compare orders or find which are behind. For one order in detail use get-order-progress."
+parameters:
+  - name: search
+    type: string
+    description: "Part of an order number, customer or machine name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, c.customer_name, o.machine_name, o.status, CURRENT_DATE - o.created_at::date AS days_open,
+         p.total AS part_processes, ROUND(p.done * 100.0 / NULLIF(p.total, 0))::int AS parts_percent,
+         b.total AS boughtouts, ROUND(b.done * 100.0 / NULLIF(b.total, 0))::int AS boughtouts_percent,
+         a.total AS assembly_items, ROUND(a.done * 100.0 / NULLIF(a.total, 0))::int AS assembly_percent,
+         COUNT(*) OVER () AS total_matches
+  FROM order_confirmation o
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN customers c ON c.id = o.customer_id
+  CROSS JOIN LATERAL (SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status IN ('Vendor process completed', 'In-Stores', 'Ready to Assemble', 'Assembly In-Progress', 'Assembly Completed')) AS done
+                      FROM production_machine_part WHERE order_id = o.id) p
+  CROSS JOIN LATERAL (SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status IN ('In-Stores', 'Ready to Assemble', 'Assembly In-Progress', 'Assembly Completed')) AS done
+                      FROM production_machine_boughtout WHERE order_id = o.id) b
+  CROSS JOIN LATERAL (SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status = 'Assembly Completed') AS done
+                      FROM (SELECT status FROM assembly_machine_sub WHERE order_id = o.id
+                            UNION ALL SELECT status FROM assembly_machine_main WHERE order_id = o.id
+                            UNION ALL SELECT status FROM assembly_machine_section WHERE order_id = o.id) x) a
+  WHERE o.status <> 'Order Closed'
+    AND ($1::text = '' OR COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%' OR c.customer_name ILIKE '%' || $1 || '%' OR o.machine_name ILIKE '%' || $1 || '%')
+  ORDER BY o.created_at
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-acceptance-status
+type: postgres-sql
+source: process-mgmt-db
+description: "Whether vendors and suppliers have accepted the work or items sent to them: waiting, accepted or rejected, with their remarks. Open orders only."
+parameters:
+  - name: acceptance
+    type: string
+    description: "waiting, accepted or rejected. Empty for all."
+    default: ""
+  - name: vendor_or_supplier
+    type: string
+    description: "Part of a vendor or supplier name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH items AS (
+    SELECT 'vendor' AS party_type, order_id, part_name AS item_name, process_name, vendor_name AS party_name,
+           CASE WHEN status = 'Vendor acceptance pending' THEN 'waiting' WHEN status = 'Vendor Rejected' THEN 'rejected'
+                WHEN vendor_accept_status = 'accepted' THEN 'accepted' END AS acceptance,
+           vendor_accept_remarks AS remarks, vendor_accept_at AS answered_at, delivery_date
+    FROM production_machine_part
+    UNION ALL
+    SELECT 'supplier', order_id, bought_out_name, NULL, supplier_name,
+           CASE WHEN status = 'Pending Supplier Acceptance' THEN 'waiting' WHEN status = 'Supplier Rejected' THEN 'rejected'
+                WHEN supplier_accept_status = 'accepted' THEN 'accepted' END,
+           supplier_accept_remarks, supplier_accept_at, delivery_date
+    FROM production_machine_boughtout
+  )
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, i.party_type, i.party_name, i.item_name, i.process_name, i.acceptance, i.remarks,
+         CASE WHEN i.acceptance <> 'waiting' THEN i.answered_at::date::text END AS answered_on,
+         chatbot.dt(i.delivery_date)::text AS delivery_date, COUNT(*) OVER () AS total_matches
+  FROM items i
+  JOIN order_confirmation o ON o.id = i.order_id AND o.status <> 'Order Closed'
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE i.acceptance IS NOT NULL
+    AND ($1::text = '' OR i.acceptance = LOWER($1))
+    AND ($2::text = '' OR i.party_name ILIKE '%' || $2 || '%')
+  ORDER BY 1, i.party_type, i.party_name
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: list-rescheduled-deliveries
+type: postgres-sql
+source: process-mgmt-db
+description: "Part deliveries that were rescheduled: old date, new date, reason and who changed it, latest first."
+parameters:
+  - name: search
+    type: string
+    description: "Part of an order number, part or vendor name. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, h.type_name AS part_name, pm.process_name, pm.vendor_name,
+         chatbot.dt(substring(h.data ->> 'action' FROM 'from (\S+) to '))::text AS old_delivery_date,
+         chatbot.dt(substring(h.data ->> 'action' FROM ' to (\S+)$'))::text AS new_delivery_date,
+         h.remarks AS reason, u.emp_name AS changed_by, to_char(h.created_at, 'YYYY-MM-DD') AS changed_on,
+         COUNT(*) OVER () AS total_matches
+  -- read from the history: production_part_reschedule rows are saved without the part they belong to
+  FROM production_machine_history h
+  JOIN production_machine_part pm ON pm.id::text = h.parent_id
+  JOIN order_confirmation o ON o.id = pm.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN users u ON u.id::text = h.changed_by
+  WHERE h.data ->> 'action' ILIKE '%rescheduled%'
+    AND ($1::text = '' OR COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%' OR h.type_name ILIKE '%' || $1 || '%' OR pm.vendor_name ILIKE '%' || $1 || '%')
+    AND ($2::text = '' OR h.created_at >= NULLIF($2, '')::date)
+    AND ($3::text = '' OR h.created_at < NULLIF($3, '')::date + 1)
+  ORDER BY h.created_at DESC
+  LIMIT LEAST(GREATEST($4::int, 1), 200)
+---
+kind: tool
+name: list-pending-documents
+type: postgres-sql
+source: process-mgmt-db
+description: "Paperwork still to be made: delivery challans for parts at vendors, purchase orders for accepted boughtouts, and invoices for assembled or closed orders."
+parameters:
+  - name: document_type
+    type: string
+    description: "delivery challan, purchase order or invoice. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH todo AS (
+    SELECT 'delivery challan' AS document_type, order_id, vendor_name AS party_name, part_name AS item_name, COUNT(*) AS entries
+    FROM production_machine_part WHERE status = 'Vendor In-Progress' AND challan_no IS NULL
+    GROUP BY order_id, vendor_name, part_name
+    UNION ALL
+    SELECT 'purchase order', order_id, supplier_name, bought_out_name, 1
+    FROM production_machine_boughtout WHERE supplier_accept_status = 'accepted' AND po_id IS NULL
+    UNION ALL
+    SELECT 'invoice', o.id, c.customer_name, o.machine_name, 1
+    FROM order_confirmation o LEFT JOIN customers c ON c.id = o.customer_id
+    WHERE o.status IN ('Assembly Completed', 'Order Closed') AND o.invoice_id IS NULL
+  )
+  SELECT t.document_type, COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, t.party_name, t.item_name, t.entries, o.status AS order_status,
+         COUNT(*) OVER () AS total_matches
+  FROM todo t
+  JOIN order_confirmation o ON o.id = t.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE $1::text = '' OR t.document_type = LOWER($1)
+  ORDER BY 1, 2, 3, 4
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-recent-activity
+type: postgres-sql
+source: process-mgmt-db
+description: "What people did across all orders and quotations, newest first. Use for \"what happened today\" or \"what did this person do\". For one order use get-order-history."
+parameters:
+  - name: employee
+    type: string
+    description: "Part of an employee name. Empty for everyone."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of an action or item name, e.g. Challan, Delivery, Payment. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT to_char(h.created_at, 'YYYY-MM-DD HH24:MI') AS done_at, u.emp_name AS done_by, CASE WHEN h.data ->> 'action' LIKE '%rescheduled from%' THEN concat('Delivery rescheduled from ',
+           COALESCE(chatbot.dt(substring(h.data ->> 'action' FROM 'from (\S+) to '))::text, 'no date'), ' to ',
+           COALESCE(chatbot.dt(substring(h.data ->> 'action' FROM ' to (\S+)$'))::text, 'no date'))
+         ELSE h.data ->> 'action' END AS action,
+         h.type AS item_type, CASE WHEN h.type = 'Order' THEN o.machine_name ELSE h.type_name END AS item_name,
+         CASE WHEN o.id IS NOT NULL THEN COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) WHEN h.type = 'Quotation' THEN mq.quotation_no END AS order_or_quotation_no,
+         h.remarks, COUNT(*) OVER () AS total_matches
+  FROM production_machine_history h
+  LEFT JOIN production_machine_part pm ON pm.id::text = h.parent_id
+  LEFT JOIN production_machine_boughtout bo ON bo.id::text = h.parent_id
+  LEFT JOIN order_confirmation o ON o.id = COALESCE(h.order_id, pm.order_id, bo.order_id)
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN machine_quotation mq ON mq.id::text = h.parent_id
+  LEFT JOIN users u ON u.id::text = h.changed_by
+  WHERE ($1::text = '' OR u.emp_name ILIKE '%' || $1 || '%')
+    AND ($2::text = '' OR h.data ->> 'action' ILIKE '%' || $2 || '%' OR h.type_name ILIKE '%' || $2 || '%')
+    AND ($3::text = '' OR h.created_at >= NULLIF($3, '')::date)
+    AND ($4::text = '' OR h.created_at < NULLIF($4, '')::date + 1)
+  ORDER BY h.created_at DESC
+  LIMIT LEAST(GREATEST($5::int, 1), 200)
+---
+# ===================== ENGINEERING =====================
+kind: tool
+name: list-assemblies
+type: postgres-sql
+source: process-mgmt-db
+description: "Sub, main and section assemblies with the machines they belong to and how many items each contains."
+parameters:
+  - name: assembly_type
+    type: string
+    description: "sub, main or section. Empty for all."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of an assembly or machine name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH a AS (
+    SELECT 'sub' AS assembly_type, s.id, s.sub_assembly_name AS assembly_name, s.serial_no,
+           (SELECT string_agg(DISTINCT m.machine_name, ', ') FROM sub_assembly_machines x
+            JOIN machines m ON m.id::text = x.machine_id::text WHERE x.sub_assembly_id::text = s.id::text) AS machines
+    FROM sub_assembly s WHERE s.is_active
+    UNION ALL
+    SELECT 'main', s.id, s.main_assembly_name, s.serial_no, m.machine_name
+    FROM main_assembly s LEFT JOIN machines m ON m.id = s.machine_id WHERE s.is_active
+    UNION ALL
+    SELECT 'section', s.id, s.section_assembly_name, s.serial_no, m.machine_name
+    FROM section_assembly s LEFT JOIN machines m ON m.id = s.machine_id WHERE s.is_active
+  ),
+  d AS (
+    SELECT 'sub' AS assembly_type, sub_assembly_id AS assembly_id, part_id, bought_out_id,
+           NULL::uuid AS child_sub_id, NULL::uuid AS child_main_id, qty FROM sub_assembly_detail
+    UNION ALL SELECT 'main', main_assembly_id, part_id, bought_out_id, sub_assembly_id, NULL, qty FROM main_assembly_detail
+    UNION ALL SELECT 'section', section_assembly_id, part_id, bought_out_id, sub_assembly_id, main_assembly_id, qty FROM section_assembly_detail
+  )
+  SELECT a.assembly_type, a.assembly_name, a.serial_no, a.machines,
+         (SELECT COUNT(*) FROM d WHERE d.assembly_type = a.assembly_type AND d.assembly_id = a.id) AS items,
+         COUNT(*) OVER () AS total_matches
+  FROM a
+  WHERE ($1::text = '' OR a.assembly_type = LOWER($1))
+    AND ($2::text = '' OR a.assembly_name ILIKE '%' || $2 || '%' OR a.machines ILIKE '%' || $2 || '%')
+  ORDER BY 1, 2
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: get-assembly-contents
+type: postgres-sql
+source: process-mgmt-db
+description: "What one assembly is made of: its parts, boughtouts and smaller assemblies with quantities. This is the design, not the progress of an order."
+parameters:
+  - name: assembly_name
+    type: string
+    description: "Part of the assembly name."
+  - name: assembly_type
+    type: string
+    description: "sub, main or section. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH a AS (
+    SELECT 'sub' AS assembly_type, s.id, s.sub_assembly_name AS assembly_name, s.serial_no,
+           (SELECT string_agg(DISTINCT m.machine_name, ', ') FROM sub_assembly_machines x
+            JOIN machines m ON m.id::text = x.machine_id::text WHERE x.sub_assembly_id::text = s.id::text) AS machines
+    FROM sub_assembly s WHERE s.is_active
+    UNION ALL
+    SELECT 'main', s.id, s.main_assembly_name, s.serial_no, m.machine_name
+    FROM main_assembly s LEFT JOIN machines m ON m.id = s.machine_id WHERE s.is_active
+    UNION ALL
+    SELECT 'section', s.id, s.section_assembly_name, s.serial_no, m.machine_name
+    FROM section_assembly s LEFT JOIN machines m ON m.id = s.machine_id WHERE s.is_active
+  ),
+  d AS (
+    SELECT 'sub' AS assembly_type, sub_assembly_id AS assembly_id, part_id, bought_out_id,
+           NULL::uuid AS child_sub_id, NULL::uuid AS child_main_id, qty FROM sub_assembly_detail
+    UNION ALL SELECT 'main', main_assembly_id, part_id, bought_out_id, sub_assembly_id, NULL, qty FROM main_assembly_detail
+    UNION ALL SELECT 'section', section_assembly_id, part_id, bought_out_id, sub_assembly_id, main_assembly_id, qty FROM section_assembly_detail
+  )
+  SELECT a.assembly_type, a.assembly_name, a.machines,
+         CASE WHEN d.child_sub_id IS NOT NULL THEN 'sub assembly' WHEN d.child_main_id IS NOT NULL THEN 'main assembly'
+              WHEN d.part_id IS NOT NULL THEN 'part' ELSE 'boughtout' END AS item_type,
+         COALESCE(cs.sub_assembly_name, cm.main_assembly_name, p.part_name, b.bought_out_name) AS item_name,
+         p.part_code, d.qty, COUNT(*) OVER () AS total_matches
+  FROM a
+  JOIN d ON d.assembly_type = a.assembly_type AND d.assembly_id = a.id
+  LEFT JOIN parts p ON p.id = d.part_id
+  LEFT JOIN bought_out b ON b.id = d.bought_out_id
+  LEFT JOIN sub_assembly cs ON cs.id = d.child_sub_id
+  LEFT JOIN main_assembly cm ON cm.id = d.child_main_id
+  WHERE $1::text <> '' AND a.assembly_name ILIKE '%' || $1 || '%'
+    AND ($2::text = '' OR a.assembly_type = LOWER($2))
+  ORDER BY 1, 2, 4, 5
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: get-machine-structure
+type: postgres-sql
+source: process-mgmt-db
+description: "The section, main and sub assemblies that belong to a machine model, with quantity where one is set. Use get-assembly-contents to look inside one, or get-machine-requirements for the total parts needed."
+parameters:
+  - name: machine_name
+    type: string
+    description: "Part of the machine name or model number."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT m.machine_name, m.model_no, x.assembly_type, x.assembly_name, x.serial_no, x.qty, COUNT(*) OVER () AS total_matches
+  FROM machines m
+  JOIN (
+    SELECT machine_id, 'section' AS assembly_type, section_assembly_name AS assembly_name, serial_no, NULL::int AS qty FROM section_assembly WHERE is_active
+    UNION ALL SELECT machine_id, 'main', main_assembly_name, serial_no, NULL FROM main_assembly WHERE is_active
+    UNION ALL SELECT a.machine_id, 'sub', s.sub_assembly_name, s.serial_no, MAX(a.qty)
+    FROM (SELECT machine_id, sub_assembly_id, qty FROM machine_sub_assembly
+          UNION ALL SELECT machine_id::uuid, sub_assembly_id::uuid, NULL FROM sub_assembly_machines) a
+    JOIN sub_assembly s ON s.id = a.sub_assembly_id AND s.is_active
+    GROUP BY a.machine_id, s.id, s.sub_assembly_name, s.serial_no
+  ) x ON x.machine_id = m.id
+  WHERE $1::text <> '' AND (m.machine_name ILIKE '%' || $1 || '%' OR m.model_no ILIKE '%' || $1 || '%')
+  ORDER BY 1, 3, 4
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: get-machine-requirements
+type: postgres-sql
+source: process-mgmt-db
+description: "Total parts and boughtouts needed to build a machine, worked out through all its section, main and sub assemblies, with stock and shortage for parts. Use for \"what do we need to build\" or \"can we build\". Stock for boughtouts is not recorded."
+parameters:
+  - name: machine_name
+    type: string
+    description: "Part of the machine name or model number."
+  - name: quantity
+    type: integer
+    description: "How many machines to build."
+    default: 1
+  - name: only_shortages
+    type: boolean
+    description: "true to list only parts that are short."
+    default: false
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH sec AS (
+    SELECT m.id AS machine_id, m.machine_name, d.*
+    FROM machines m
+    JOIN section_assembly s ON s.machine_id = m.id
+    JOIN section_assembly_detail d ON d.section_assembly_id = s.id
+    WHERE $1::text <> '' AND (m.machine_name ILIKE '%' || $1 || '%' OR m.model_no ILIKE '%' || $1 || '%')
+  ),
+  items AS (
+    SELECT machine_id, machine_name, part_id, bought_out_id, qty FROM sec
+    WHERE sub_assembly_id IS NULL AND main_assembly_id IS NULL
+    UNION ALL
+    SELECT sec.machine_id, sec.machine_name, x.part_id, x.bought_out_id, sec.qty * x.qty
+    FROM sec JOIN sub_assembly_detail x ON x.sub_assembly_id = sec.sub_assembly_id
+    UNION ALL
+    SELECT sec.machine_id, sec.machine_name, y.part_id, y.bought_out_id, sec.qty * y.qty
+    FROM sec JOIN main_assembly_detail y ON y.main_assembly_id = sec.main_assembly_id
+    WHERE sec.sub_assembly_id IS NULL AND y.sub_assembly_id IS NULL
+    UNION ALL
+    SELECT sec.machine_id, sec.machine_name, x.part_id, x.bought_out_id, sec.qty * y.qty * x.qty
+    FROM sec JOIN main_assembly_detail y ON y.main_assembly_id = sec.main_assembly_id
+    JOIN sub_assembly_detail x ON x.sub_assembly_id = y.sub_assembly_id
+    WHERE sec.sub_assembly_id IS NULL
+  ),
+  need AS (
+    SELECT i.machine_name, CASE WHEN i.part_id IS NOT NULL THEN 'part' ELSE 'boughtout' END AS item_type,
+           COALESCE(p.part_name, b.bought_out_name) AS item_name, p.part_code,
+           SUM(i.qty) * GREATEST($2::int, 1) AS required_qty,
+           CASE WHEN i.part_id IS NOT NULL THEN COALESCE(p.available_aty, 0) END AS available_qty,
+           COALESCE(p.days, b.days) AS lead_time_days
+    FROM items i
+    LEFT JOIN parts p ON p.id = i.part_id
+    LEFT JOIN bought_out b ON b.id = i.bought_out_id
+    WHERE i.part_id IS NOT NULL OR i.bought_out_id IS NOT NULL
+    GROUP BY i.machine_id, i.machine_name, i.part_id, i.bought_out_id, p.part_name, b.bought_out_name, p.part_code, p.available_aty, p.days, b.days
+  )
+  SELECT machine_name, item_type, item_name, part_code, required_qty::int AS required_qty, available_qty,
+         GREATEST(required_qty - available_qty, 0)::int AS shortage, lead_time_days, COUNT(*) OVER () AS total_matches
+  FROM need
+  WHERE NOT $3::boolean OR required_qty > available_qty
+  ORDER BY 1, 2 DESC, 3
+  LIMIT LEAST(GREATEST($4::int, 1), 200)
+---
+kind: tool
+name: find-item-usage
+type: postgres-sql
+source: process-mgmt-db
+description: "Where a part or boughtout is used: every assembly that contains it with quantity, and the machines it is linked to."
+parameters:
+  - name: item_name
+    type: string
+    description: "Part of the part name, part code or boughtout name."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH a AS (
+    SELECT 'sub' AS assembly_type, s.id, s.sub_assembly_name AS assembly_name, s.serial_no,
+           (SELECT string_agg(DISTINCT m.machine_name, ', ') FROM sub_assembly_machines x
+            JOIN machines m ON m.id::text = x.machine_id::text WHERE x.sub_assembly_id::text = s.id::text) AS machines
+    FROM sub_assembly s WHERE s.is_active
+    UNION ALL
+    SELECT 'main', s.id, s.main_assembly_name, s.serial_no, m.machine_name
+    FROM main_assembly s LEFT JOIN machines m ON m.id = s.machine_id WHERE s.is_active
+    UNION ALL
+    SELECT 'section', s.id, s.section_assembly_name, s.serial_no, m.machine_name
+    FROM section_assembly s LEFT JOIN machines m ON m.id = s.machine_id WHERE s.is_active
+  ),
+  d AS (
+    SELECT 'sub' AS assembly_type, sub_assembly_id AS assembly_id, part_id, bought_out_id,
+           NULL::uuid AS child_sub_id, NULL::uuid AS child_main_id, qty FROM sub_assembly_detail
+    UNION ALL SELECT 'main', main_assembly_id, part_id, bought_out_id, sub_assembly_id, NULL, qty FROM main_assembly_detail
+    UNION ALL SELECT 'section', section_assembly_id, part_id, bought_out_id, sub_assembly_id, main_assembly_id, qty FROM section_assembly_detail
+  ),
+  i AS (
+    SELECT 'part' AS item_type, id, part_name AS item_name FROM parts
+    WHERE $1::text <> '' AND (part_name ILIKE '%' || $1 || '%' OR part_code ILIKE '%' || $1 || '%')
+    UNION ALL
+    SELECT 'boughtout', id, bought_out_name FROM bought_out WHERE $1::text <> '' AND bought_out_name ILIKE '%' || $1 || '%'
+  )
+  SELECT u.*, COUNT(*) OVER () AS total_matches FROM (
+    SELECT i.item_type, i.item_name, a.assembly_type || ' assembly' AS used_in, a.assembly_name AS name, a.machines, d.qty
+    FROM i JOIN d ON d.part_id = i.id OR d.bought_out_id = i.id
+    JOIN a ON a.assembly_type = d.assembly_type AND a.id = d.assembly_id
+    UNION ALL
+    SELECT i.item_type, i.item_name, 'machine', m.machine_name, m.machine_name, NULL
+    FROM i JOIN part_machine x ON x.part_id = i.id JOIN machines m ON m.id = x.machine_id
+    UNION ALL
+    SELECT i.item_type, i.item_name, 'machine', m.machine_name, m.machine_name, NULL
+    FROM i JOIN bought_out_machine x ON x.bought_out_id = i.id JOIN machines m ON m.id = x.machine_id
+  ) u
+  ORDER BY 1, 2, 3, 4
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: get-part-processes
+type: postgres-sql
+source: process-mgmt-db
+description: "Manufacturing processes of a part with in-house cost, time, and the number of vendors and lowest vendor price for each."
+parameters:
+  - name: part_name
+    type: string
+    description: "Part of the part name or part code."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT p.part_name, p.part_code, pr.process_name, chatbot.num(pp.process_cost)::float8 AS process_cost, pp.process_time,
+         COUNT(v.id) AS vendors, MIN(chatbot.num(v.part_process_vendor_price))::float8 AS lowest_vendor_price,
+         COUNT(*) OVER () AS total_matches
+  FROM parts p
+  JOIN part_process pp ON pp.part_id = p.id
+  JOIN process pr ON pr.id = pp.process_id
+  LEFT JOIN part_process_vendor v ON v.part_process_id = pp.id AND v.is_active
+  WHERE $1::text <> '' AND (p.part_name ILIKE '%' || $1 || '%' OR p.part_code ILIKE '%' || $1 || '%')
+  GROUP BY pp.id, p.part_name, p.part_code, pr.process_name, pp.process_cost, pp.process_time
+  ORDER BY 1, 3
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-machine-boughtouts
+type: postgres-sql
+source: process-mgmt-db
+description: "Boughtout items linked to a machine model, with category and lead time."
+parameters:
+  - name: machine_name
+    type: string
+    description: "Part of the machine name or model number."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT m.machine_name, m.model_no, b.bought_out_name, b.bought_out_category, b.days AS lead_time_days, COUNT(*) OVER () AS total_matches
+  FROM bought_out_machine x
+  JOIN machines m ON m.id = x.machine_id
+  JOIN bought_out b ON b.id = x.bought_out_id
+  WHERE $1::text <> '' AND (m.machine_name ILIKE '%' || $1 || '%' OR m.model_no ILIKE '%' || $1 || '%')
+  ORDER BY 1, 3
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-processes
+type: postgres-sql
+source: process-mgmt-db
+description: "Process master (CNC, grinding and so on) with how many parts need each process and how many active vendors offer it."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a process name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT pr.process_name,
+         (SELECT COUNT(DISTINCT pp.part_id) FROM part_process pp WHERE pp.process_id = pr.id) AS parts,
+         (SELECT COUNT(DISTINCT vp.vendor_id) FROM vendorprocess vp JOIN vendors v ON v.id = vp.vendor_id AND v.is_active
+          WHERE vp.process_id = pr.id::text) AS vendors,
+         COUNT(*) OVER () AS total_matches
+  FROM process pr
+  WHERE pr.is_active AND ($1::text = '' OR pr.process_name ILIKE '%' || $1 || '%')
+  ORDER BY 1
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-attachments
+type: postgres-sql
+source: process-mgmt-db
+description: "Drawings and files attached to parts, boughtouts, assemblies and machines. Gives file names only, not the files."
+parameters:
+  - name: attached_to
+    type: string
+    description: "part, boughtout, sub_assembly, main_assembly, section_assembly or machine. Empty for all."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a file or item name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT x.*, COUNT(*) OVER () AS total_matches FROM (
+    SELECT f.parent_type AS attached_to,
+           COALESCE(p.part_name, b.bought_out_name, s.sub_assembly_name, ma.main_assembly_name, se.section_assembly_name, m.machine_name) AS item_name,
+           f.file_name, f.file_type, to_char(f.created_at, 'YYYY-MM-DD') AS uploaded_on
+    FROM attachment f
+    LEFT JOIN parts p ON p.id::text = f.parent_id
+    LEFT JOIN bought_out b ON b.id::text = f.parent_id
+    LEFT JOIN sub_assembly s ON s.id::text = f.parent_id
+    LEFT JOIN main_assembly ma ON ma.id::text = f.parent_id
+    LEFT JOIN section_assembly se ON se.id::text = f.parent_id
+    LEFT JOIN machines m ON m.id::text = f.parent_id
+    WHERE f.is_active
+  ) x
+  WHERE ($1::text = '' OR x.attached_to ILIKE '%' || $1 || '%')
+    AND ($2::text = '' OR x.item_name ILIKE '%' || $2 || '%' OR x.file_name ILIKE '%' || $2 || '%')
+  ORDER BY 1, 2, 3
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+# ===================== INVENTORY =====================
+kind: tool
+name: search-parts
+type: postgres-sql
+source: process-mgmt-db
+description: "Parts with stock on hand, minimum stock, lead time in days and their manufacturing processes."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a part name or part code. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT p.part_name, p.part_code, p.available_aty AS available_qty, p.minimum_stock_qty, p.days AS lead_time_days,
+         (SELECT string_agg(DISTINCT pr.process_name, ', ') FROM part_process pp
+          JOIN process pr ON pr.id = pp.process_id WHERE pp.part_id = p.id) AS processes,
+         COUNT(*) OVER () AS total_matches
+  FROM parts p
+  WHERE p.is_active AND ($1::text = '' OR p.part_name ILIKE '%' || $1 || '%' OR p.part_code ILIKE '%' || $1 || '%')
+  ORDER BY p.part_name
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-low-stock-parts
+type: postgres-sql
+source: process-mgmt-db
+description: "Parts whose available stock is below their minimum stock level, largest shortage first."
+parameters:
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT p.part_name, p.part_code, COALESCE(p.available_aty, 0) AS available_qty, p.minimum_stock_qty,
+         p.minimum_stock_qty - COALESCE(p.available_aty, 0) AS shortage, p.days AS lead_time_days,
+         COUNT(*) OVER () AS total_matches
+  FROM parts p
+  WHERE p.is_active AND COALESCE(p.available_aty, 0) < p.minimum_stock_qty
+  ORDER BY shortage DESC
+  LIMIT LEAST(GREATEST($1::int, 1), 200)
+---
+kind: tool
+name: search-boughtouts
+type: postgres-sql
+source: process-mgmt-db
+description: "Boughtout (purchased) items with each supplier, supplier price and delivery time. One row per supplier. Use to compare suppliers for an item. There is no stock count for boughtouts."
+parameters:
+  - name: search
+    type: string
+    description: "Part of an item or supplier name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT b.bought_out_name, b.bought_out_category, s.supplier_name,
+         chatbot.num(bs.cost)::float8 AS supplier_cost, bs.delivery_time, COUNT(*) OVER () AS total_matches
+  FROM bought_out b
+  LEFT JOIN bought_out_supplier bs ON bs.bought_out_id = b.id AND bs.is_active
+  LEFT JOIN suppliers s ON s.id = bs.supplier_id
+  WHERE b.is_active AND ($1::text = '' OR b.bought_out_name ILIKE '%' || $1 || '%' OR s.supplier_name ILIKE '%' || $1 || '%')
+  ORDER BY b.bought_out_name, supplier_cost
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-machines
+type: postgres-sql
+source: process-mgmt-db
+description: "Machine models with side type, spindles and how many orders each has had."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a machine name or model number. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT m.machine_name, m.model_no, m.side_type, m.spindles, m.min_spindles, m.max_spindles, m.is_spm,
+         (SELECT COUNT(*) FROM order_confirmation o WHERE o.machine_id = m.id AND o.status IS NOT NULL) AS order_count,
+         COUNT(*) OVER () AS total_matches
+  FROM machines m
+  WHERE m.is_active AND ($1::text = '' OR m.machine_name ILIKE '%' || $1 || '%' OR m.model_no ILIKE '%' || $1 || '%')
+  ORDER BY m.machine_name
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-machine-parts
+type: postgres-sql
+source: process-mgmt-db
+description: "Parts linked to a machine model, with current stock."
+parameters:
+  - name: machine_name
+    type: string
+    description: "Part of the machine name or model number."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT m.machine_name, m.model_no, p.part_name, p.part_code, p.available_aty AS available_qty,
+         p.minimum_stock_qty, COUNT(*) OVER () AS total_matches
+  FROM part_machine pm
+  JOIN machines m ON m.id = pm.machine_id
+  JOIN parts p ON p.id = pm.part_id
+  WHERE $1::text <> '' AND (m.machine_name ILIKE '%' || $1 || '%' OR m.model_no ILIKE '%' || $1 || '%')
+  ORDER BY 1, 3
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+# ===================== SALES =====================
+kind: tool
+name: list-enquiries
+type: postgres-sql
+source: process-mgmt-db
+description: "Customer enquiries with status, source and follow-up person, newest first."
+parameters:
+  - name: status
+    type: string
+    description: "Open, In Progress, Approved or Rejected. Empty for all."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a customer, machine or employee name. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT e.customer_name, e.machine_name, e.contact_no, e.enquiry_status, e.enquiry_resource AS source,
+         u1.emp_name AS created_by, u2.emp_name AS follow_up_by, e.remarks,
+         to_char(e.created_at, 'YYYY-MM-DD') AS enquiry_date, COUNT(*) OVER () AS total_matches
+  FROM enquiries e
+  LEFT JOIN users u1 ON u1.id = e.level1_user
+  LEFT JOIN users u2 ON u2.id = e.level2_user
+  WHERE ($1::text = '' OR LOWER(e.enquiry_status) = LOWER($1))
+    AND ($2::text = '' OR e.customer_name ILIKE '%' || $2 || '%' OR e.machine_name ILIKE '%' || $2 || '%'
+         OR u1.emp_name ILIKE '%' || $2 || '%' OR u2.emp_name ILIKE '%' || $2 || '%')
+    AND ($3::text = '' OR e.created_at >= NULLIF($3, '')::date)
+    AND ($4::text = '' OR e.created_at < NULLIF($4, '')::date + 1)
+  ORDER BY e.created_at DESC
+  LIMIT LEAST(GREATEST($5::int, 1), 200)
+---
+kind: tool
+name: list-quotations
+type: postgres-sql
+source: process-mgmt-db
+description: "Machine and spares quotations with customer, status and cost (before GST), newest first. Costs are for the whole quotation, not per unit."
+parameters:
+  - name: status
+    type: string
+    description: "Draft, Pending Verification, Pending Approval, Approved or Rejected. Empty for all."
+    default: ""
+  - name: quotation_type
+    type: string
+    description: "machine or spares. Empty for both."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a quotation number, customer, machine or follow-up person. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH aq AS (
+    SELECT 'machine' AS quotation_type, id, quotation_no, quotation_date, reminder_date, status, qty,
+           initial_cost, approved_cost, customer_id, machine_id, follow_up_user_id, created_at FROM machine_quotation
+    UNION ALL
+    SELECT 'spares', id, quotation_no, quotation_date, reminder_date, status, qty,
+           initial_cost, approved_cost, customer_id, machine_id, follow_up_user_id, created_at FROM spares_quotation
+  )
+  SELECT aq.quotation_no, aq.quotation_type, c.customer_name, m.machine_name, aq.status, aq.qty,
+         chatbot.num(aq.initial_cost)::float8 AS initial_cost,
+         chatbot.num(aq.approved_cost)::float8 AS approved_cost,
+         aq.quotation_date::date::text AS quotation_date, aq.reminder_date::date::text AS reminder_date,
+         u.emp_name AS follow_up_by, COUNT(*) OVER () AS total_matches
+  FROM aq
+  LEFT JOIN customers c ON c.id = aq.customer_id
+  LEFT JOIN machines m ON m.id = aq.machine_id
+  LEFT JOIN users u ON u.id = aq.follow_up_user_id
+  WHERE ($1::text = '' OR LOWER(aq.status) = LOWER($1))
+    AND ($2::text = '' OR aq.quotation_type = LOWER($2))
+    AND ($3::text = '' OR aq.quotation_no ILIKE '%' || $3 || '%' OR c.customer_name ILIKE '%' || $3 || '%'
+         OR m.machine_name ILIKE '%' || $3 || '%' OR u.emp_name ILIKE '%' || $3 || '%')
+    AND ($4::text = '' OR aq.quotation_date >= NULLIF($4, '')::date)
+    AND ($5::text = '' OR aq.quotation_date < NULLIF($5, '')::date + 1)
+  ORDER BY aq.created_at DESC
+  LIMIT LEAST(GREATEST($6::int, 1), 200)
+---
+kind: tool
+name: list-quotation-reminders
+type: postgres-sql
+source: process-mgmt-db
+description: "Quotations that are not yet approved or rejected and need follow-up in a date range, by reminder date."
+parameters:
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty to include all past reminders."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH aq AS (
+    SELECT 'machine' AS quotation_type, id, quotation_no, quotation_date, reminder_date, status, qty,
+           initial_cost, approved_cost, customer_id, machine_id, follow_up_user_id, created_at FROM machine_quotation
+    UNION ALL
+    SELECT 'spares', id, quotation_no, quotation_date, reminder_date, status, qty,
+           initial_cost, approved_cost, customer_id, machine_id, follow_up_user_id, created_at FROM spares_quotation
+  )
+  SELECT aq.quotation_no, aq.quotation_type, c.customer_name, m.machine_name, aq.status, aq.qty,
+         chatbot.num(aq.initial_cost)::float8 AS initial_cost,
+         chatbot.num(aq.approved_cost)::float8 AS approved_cost,
+         aq.quotation_date::date::text AS quotation_date, aq.reminder_date::date::text AS reminder_date,
+         u.emp_name AS follow_up_by, COUNT(*) OVER () AS total_matches
+  FROM aq
+  LEFT JOIN customers c ON c.id = aq.customer_id
+  LEFT JOIN machines m ON m.id = aq.machine_id
+  LEFT JOIN users u ON u.id = aq.follow_up_user_id
+  WHERE aq.reminder_date IS NOT NULL
+    AND COALESCE(aq.status, '') NOT IN ('Approved', 'Rejected')
+    AND ($1::text = '' OR aq.reminder_date >= NULLIF($1, '')::date)
+    AND ($2::text = '' OR aq.reminder_date < NULLIF($2, '')::date + 1)
+  ORDER BY aq.reminder_date
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: quotation-summary
+type: postgres-sql
+source: process-mgmt-db
+description: "Quotation count and value by month, type and status. Use the Approved rows for won business. Values exclude GST. Months come from the quotation date."
+parameters:
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+statement: |
+  WITH aq AS (
+    SELECT 'machine' AS quotation_type, id, quotation_no, quotation_date, reminder_date, status, qty,
+           initial_cost, approved_cost, customer_id, machine_id, follow_up_user_id, created_at FROM machine_quotation
+    UNION ALL
+    SELECT 'spares', id, quotation_no, quotation_date, reminder_date, status, qty,
+           initial_cost, approved_cost, customer_id, machine_id, follow_up_user_id, created_at FROM spares_quotation
+  )
+  SELECT to_char(quotation_date, 'YYYY-MM') AS month, quotation_type, status, COUNT(*) AS quotations,
+         COALESCE(SUM(chatbot.num(COALESCE(approved_cost, initial_cost))), 0)::float8 AS total_value
+  FROM aq
+  WHERE ($1::text = '' OR quotation_date >= NULLIF($1, '')::date)
+    AND ($2::text = '' OR quotation_date < NULLIF($2, '')::date + 1)
+  GROUP BY 1, 2, 3
+  ORDER BY 1 DESC, 2, 3
+  LIMIT 200
+---
+kind: tool
+name: search-customers
+type: postgres-sql
+source: process-mgmt-db
+description: "Customers with address, contact number, number of orders and total approved value."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a customer name or city. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT c.customer_name, c.customer_city, c.customer_state, c.customer_mobile_no1 AS mobile, c.customer_gst AS gst,
+         concat_ws(', ', NULLIF(c.customer_address1, ''), NULLIF(c.customer_address2, ''), NULLIF(c.customer_pincode, '')) AS address,
+         COUNT(o.id) AS order_count,
+         COALESCE(SUM(chatbot.num(COALESCE(q.approved_cost, sq.approved_cost))), 0)::float8 AS total_order_value,
+         COUNT(*) OVER () AS total_matches
+  FROM customers c
+  LEFT JOIN order_confirmation o ON o.customer_id = c.id AND o.status IS NOT NULL
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE c.is_active AND ($1::text = '' OR c.customer_name ILIKE '%' || $1 || '%' OR c.customer_city ILIKE '%' || $1 || '%')
+  GROUP BY c.id, c.customer_name, c.customer_city, c.customer_state, c.customer_mobile_no1, c.customer_gst,
+           c.customer_address1, c.customer_address2, c.customer_pincode
+  ORDER BY total_order_value DESC, c.customer_name
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: get-quotation-details
+type: postgres-sql
+source: process-mgmt-db
+description: "Everything about one quotation: customer, costs, version, who created, verified and approved it, all remarks, rejection reason and terms."
+parameters:
+  - name: quotation_no
+    type: string
+    description: "Quotation number or part of it, e.g. MC-1778140758513 or SP-1778140758513."
+statement: |
+  WITH aq AS (
+    SELECT 'machine' AS quotation_type, id, quotation_no, quotation_date, reminder_date, status, qty, initial_cost, approved_cost,
+           customer_id, machine_id, follow_up_user_id, created_by, verified_by, verification_remarks, approved_by, approval_remarks,
+           reason, remarks, quotation_terms, quotation_version, '[]'::text AS spares FROM machine_quotation
+    UNION ALL
+    SELECT 'spares', id, quotation_no, quotation_date, reminder_date, status, qty, initial_cost, approved_cost,
+           customer_id, machine_id, follow_up_user_id, created_by, verified_by, verification_remarks, approved_by, approval_remarks,
+           reason, remarks, quotation_terms, 1, spares FROM spares_quotation
+  )
+  SELECT aq.quotation_no, aq.quotation_type, aq.quotation_version AS version, aq.status, c.customer_name, m.machine_name, aq.qty,
+         chatbot.num(aq.initial_cost)::float8 AS quoted_cost, chatbot.num(aq.approved_cost)::float8 AS approved_cost,
+         aq.quotation_date::date::text AS quotation_date, aq.reminder_date::date::text AS reminder_date,
+         f.emp_name AS follow_up_by, cb.emp_name AS created_by, vb.emp_name AS verified_by, aq.verification_remarks,
+         ab.emp_name AS approved_or_rejected_by, aq.approval_remarks, aq.reason AS rejection_reason, aq.remarks,
+         jsonb_array_length(chatbot.arr(aq.spares)) AS spare_items,
+         (SELECT string_agg(t, ' | ') FROM jsonb_array_elements_text(chatbot.arr(aq.quotation_terms)) t) AS terms
+  FROM aq
+  LEFT JOIN customers c ON c.id = aq.customer_id
+  LEFT JOIN machines m ON m.id = aq.machine_id
+  LEFT JOIN users f ON f.id = aq.follow_up_user_id
+  LEFT JOIN users cb ON cb.id = aq.created_by
+  LEFT JOIN users vb ON vb.id = aq.verified_by
+  LEFT JOIN users ab ON ab.id = aq.approved_by
+  WHERE $1::text <> '' AND aq.quotation_no ILIKE '%' || $1 || '%'
+  LIMIT 10
+---
+kind: tool
+name: list-quotation-revisions
+type: postgres-sql
+source: process-mgmt-db
+description: "Earlier versions of machine quotations with old cost, quantity, remarks and who revised them. The latest version is in get-quotation-details."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a quotation number, customer or machine. Empty for all revised quotations."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT q.quotation_no, c.customer_name, m.machine_name, (r ->> 'version')::text AS old_version,
+         chatbot.num(r ->> 'cost')::float8 AS old_cost, chatbot.num(r ->> 'qty')::float8 AS old_qty, r ->> 'remarks' AS old_remarks,
+         chatbot.dt(r ->> 'updated_at')::text AS revised_on, u.emp_name AS revised_by,
+         q.quotation_version AS current_version, chatbot.num(q.initial_cost)::float8 AS current_cost, COUNT(*) OVER () AS total_matches
+  FROM machine_quotation q
+  CROSS JOIN LATERAL jsonb_array_elements(chatbot.arr(q.revised_history)) r
+  LEFT JOIN customers c ON c.id = q.customer_id
+  LEFT JOIN machines m ON m.id = q.machine_id
+  LEFT JOIN users u ON u.id::text = r ->> 'revised_by'
+  WHERE $1::text = '' OR q.quotation_no ILIKE '%' || $1 || '%' OR c.customer_name ILIKE '%' || $1 || '%' OR m.machine_name ILIKE '%' || $1 || '%'
+  ORDER BY q.quotation_no, chatbot.num(r ->> 'version')
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-spares-quotation-items
+type: postgres-sql
+source: process-mgmt-db
+description: "Individual spare items in spares quotations with quantity and the cost entered for the item."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a quotation number, customer or spare name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT q.quotation_no, c.customer_name, m.machine_name, q.status, s ->> 'spare_name' AS spare_name, s ->> 'spare_type' AS spare_type,
+         chatbot.num(s ->> 'spare_qty')::float8 AS qty, chatbot.num(s ->> 'spare_cost')::float8 AS cost, COUNT(*) OVER () AS total_matches
+  FROM spares_quotation q
+  CROSS JOIN LATERAL jsonb_array_elements(chatbot.arr(q.spares)) s
+  LEFT JOIN customers c ON c.id = q.customer_id
+  LEFT JOIN machines m ON m.id = q.machine_id
+  WHERE $1::text = '' OR q.quotation_no ILIKE '%' || $1 || '%' OR c.customer_name ILIKE '%' || $1 || '%' OR s ->> 'spare_name' ILIKE '%' || $1 || '%'
+  ORDER BY q.created_at DESC, 5
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: get-enquiry-details
+type: postgres-sql
+source: process-mgmt-db
+description: "Full details of a customer's enquiry: address, GST, people involved, quoted cost, quantity and dates, remarks and terms."
+parameters:
+  - name: customer_name
+    type: string
+    description: "Part of the customer name."
+statement: |
+  SELECT e.customer_name, e.contact_no, e.gst_no, e.machine_name, e.enquiry_status, e.enquiry_resource AS source,
+         concat_ws(', ', NULLIF(e.address ->> 'address_1', ''), NULLIF(e.address ->> 'city', ''), NULLIF(e.address ->> 'state', ''), NULLIF(e.address ->> 'postal_code', '')) AS address,
+         e.existing_customer_id IS NOT NULL AS is_existing_customer,
+         u1.emp_name AS created_by, u2.emp_name AS follow_up_by, u3.emp_name AS technical_discussion_by, ua.emp_name AS approved_by,
+         chatbot.num(e.approval_detail ->> 'cost')::float8 AS cost, chatbot.num(e.approval_detail ->> 'quantity')::float8 AS qty,
+         chatbot.dt(e.approval_detail ->> 'quotation_date')::text AS quotation_date,
+         chatbot.dt(e.approval_detail ->> 'reminder_date')::text AS reminder_date, e.remarks,
+         (SELECT string_agg(t, ' | ') FROM jsonb_array_elements_text(chatbot.arr(e.quotation_terms::text)) t) AS terms,
+         to_char(e.created_at, 'YYYY-MM-DD') AS enquiry_date
+  FROM enquiries e
+  LEFT JOIN users u1 ON u1.id = e.level1_user
+  LEFT JOIN users u2 ON u2.id = e.level2_user
+  LEFT JOIN users u3 ON u3.id = e.technical_discussion_user
+  LEFT JOIN users ua ON ua.id::text = e.approval_detail ->> 'approved_by'
+  WHERE $1::text <> '' AND e.customer_name ILIKE '%' || $1 || '%'
+  ORDER BY e.created_at DESC
+  LIMIT 20
+---
+kind: tool
+name: enquiry-summary
+type: postgres-sql
+source: process-mgmt-db
+description: "Enquiries by source (Indiamart, call, ad and so on): how many are open, in progress, approved and rejected, and the approval rate."
+parameters:
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+statement: |
+  SELECT COALESCE(NULLIF(e.enquiry_resource, ''), 'Not given') AS source, COUNT(*) AS enquiries,
+         COUNT(*) FILTER (WHERE e.enquiry_status = 'Open') AS open, COUNT(*) FILTER (WHERE e.enquiry_status = 'In Progress') AS in_progress,
+         COUNT(*) FILTER (WHERE e.enquiry_status = 'Approved') AS approved, COUNT(*) FILTER (WHERE e.enquiry_status = 'Rejected') AS rejected,
+         ROUND(COUNT(*) FILTER (WHERE e.enquiry_status = 'Approved') * 100.0 / COUNT(*))::int AS approved_percent
+  FROM enquiries e
+  WHERE ($1::text = '' OR e.created_at >= NULLIF($1, '')::date)
+    AND ($2::text = '' OR e.created_at < NULLIF($2, '')::date + 1)
+  GROUP BY 1
+  ORDER BY 2 DESC, 1
+  LIMIT 100
+---
+kind: tool
+name: follow-up-performance
+type: postgres-sql
+source: process-mgmt-db
+description: "Quotations per follow-up person: total, approved, rejected, still pending, approved value and approval rate. Dates use the quotation date."
+parameters:
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+statement: |
+  WITH aq AS (
+    SELECT 'machine' AS quotation_type, id, quotation_no, quotation_date, reminder_date, status, qty, initial_cost, approved_cost,
+           customer_id, machine_id, follow_up_user_id, created_by, verified_by, verification_remarks, approved_by, approval_remarks,
+           reason, remarks, quotation_terms, quotation_version, '[]'::text AS spares FROM machine_quotation
+    UNION ALL
+    SELECT 'spares', id, quotation_no, quotation_date, reminder_date, status, qty, initial_cost, approved_cost,
+           customer_id, machine_id, follow_up_user_id, created_by, verified_by, verification_remarks, approved_by, approval_remarks,
+           reason, remarks, quotation_terms, 1, spares FROM spares_quotation
+  )
+  SELECT COALESCE(u.emp_name, 'Not assigned') AS follow_up_by, COUNT(*) AS quotations,
+         COUNT(*) FILTER (WHERE aq.status = 'Approved') AS approved, COUNT(*) FILTER (WHERE aq.status = 'Rejected') AS rejected,
+         COUNT(*) FILTER (WHERE COALESCE(aq.status, '') NOT IN ('Approved', 'Rejected')) AS pending,
+         COALESCE(SUM(chatbot.num(aq.approved_cost)) FILTER (WHERE aq.status = 'Approved'), 0)::float8 AS approved_value,
+         ROUND(COUNT(*) FILTER (WHERE aq.status = 'Approved') * 100.0 / COUNT(*))::int AS approved_percent
+  FROM aq LEFT JOIN users u ON u.id = aq.follow_up_user_id
+  WHERE ($1::text = '' OR aq.quotation_date >= NULLIF($1, '')::date)
+    AND ($2::text = '' OR aq.quotation_date < NULLIF($2, '')::date + 1)
+  GROUP BY 1
+  ORDER BY approved_value DESC
+  LIMIT 100
+---
+# ===================== PURCHASE =====================
+kind: tool
+name: search-vendors
+type: postgres-sql
+source: process-mgmt-db
+description: "Vendors (who do machining and other processes on parts) with address, contact number, processes offered and open work."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a vendor name, city or process name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT v.vendor_name, v.vendor_city, v.vendor_mobile_no1 AS mobile, v.vendor_gst AS gst,
+         concat_ws(', ', NULLIF(v.vendor_address1, ''), NULLIF(v.vendor_address2, ''), NULLIF(v.vendor_state, ''), NULLIF(v.vendor_pincode, '')) AS address,
+         (SELECT string_agg(DISTINCT vp.process_name, ', ') FROM vendorprocess vp WHERE vp.vendor_id = v.id) AS processes,
+         (SELECT COUNT(*) FROM production_machine_part pm WHERE pm.vendor_id = v.id::text
+            AND COALESCE(pm.status, '') NOT IN ('Vendor process completed', 'In-Stores', 'Ready to Assemble', 'Assembly In-Progress', 'Assembly Completed')) AS open_part_processes,
+         COUNT(*) OVER () AS total_matches
+  FROM vendors v
+  WHERE v.is_active AND ($1::text = '' OR v.vendor_name ILIKE '%' || $1 || '%' OR v.vendor_city ILIKE '%' || $1 || '%'
+    OR EXISTS (SELECT 1 FROM vendorprocess vp WHERE vp.vendor_id = v.id AND vp.process_name ILIKE '%' || $1 || '%'))
+  ORDER BY v.vendor_name
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: compare-vendor-prices
+type: postgres-sql
+source: process-mgmt-db
+description: "Vendor price and delivery time for each process of a part, cheapest first. Use for \"who is cheapest / fastest for this part\"."
+parameters:
+  - name: part_name
+    type: string
+    description: "Part of the part name or part code."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT p.part_name, p.part_code, pr.process_name, v.vendor_name,
+         chatbot.num(ppv.part_process_vendor_price)::float8 AS vendor_price,
+         chatbot.num(ppv.part_process_vendor_delivery_time)::float8 AS delivery_days, COUNT(*) OVER () AS total_matches
+  FROM part_process_vendor ppv
+  JOIN part_process pp ON pp.id = ppv.part_process_id
+  JOIN parts p ON p.id = pp.part_id
+  JOIN process pr ON pr.id = pp.process_id
+  JOIN vendors v ON v.id = ppv.vendor_id
+  WHERE ppv.is_active AND v.is_active
+    AND $1::text <> '' AND (p.part_name ILIKE '%' || $1 || '%' OR p.part_code ILIKE '%' || $1 || '%')
+  ORDER BY 1, 3, 5
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-vendor-work
+type: postgres-sql
+source: process-mgmt-db
+description: "Part processes given to a vendor across all orders, most recently updated first."
+parameters:
+  - name: vendor_name
+    type: string
+    description: "Part of the vendor name."
+  - name: status
+    type: string
+    description: "Part of a status, e.g. In-Progress. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT pm.vendor_name, COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, o.machine_name, pm.part_name AS item_name, pm.process_name,
+         pm.status, chatbot.num(pm.cost)::float8 AS cost, chatbot.dt(pm.delivery_date)::text AS delivery_date,
+         o.status AS order_status, COUNT(*) OVER () AS total_matches
+  FROM production_machine_part pm
+  JOIN order_confirmation o ON o.id = pm.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE $1::text <> '' AND pm.vendor_name ILIKE '%' || $1 || '%'
+    AND ($2::text = '' OR pm.status ILIKE '%' || $2 || '%')
+  ORDER BY pm.updated_at DESC
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: search-suppliers
+type: postgres-sql
+source: process-mgmt-db
+description: "Suppliers of boughtout items with address, contact number and the items they supply."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a supplier name, city or item name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT s.supplier_name, s.supplier_city, s.supplier_mobile_no1 AS mobile, s.supplier_gst AS gst,
+         concat_ws(', ', NULLIF(s.supplier_address1, ''), NULLIF(s.supplier_address2, ''), NULLIF(s.supplier_state, ''), NULLIF(s.supplier_pincode, '')) AS address,
+         (SELECT string_agg(DISTINCT b.bought_out_name, ', ') FROM bought_out_supplier bs
+          JOIN bought_out b ON b.id = bs.bought_out_id WHERE bs.supplier_id = s.id) AS items_supplied,
+         COUNT(*) OVER () AS total_matches
+  FROM suppliers s
+  WHERE s.is_active AND ($1::text = '' OR s.supplier_name ILIKE '%' || $1 || '%' OR s.supplier_city ILIKE '%' || $1 || '%'
+    OR EXISTS (SELECT 1 FROM bought_out_supplier bs JOIN bought_out b ON b.id = bs.bought_out_id
+               WHERE bs.supplier_id = s.id AND b.bought_out_name ILIKE '%' || $1 || '%'))
+  ORDER BY s.supplier_name
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-supplier-items
+type: postgres-sql
+source: process-mgmt-db
+description: "Boughtout items ordered from a supplier across all orders, most recently updated first."
+parameters:
+  - name: supplier_name
+    type: string
+    description: "Part of the supplier name."
+  - name: status
+    type: string
+    description: "Part of a status, e.g. In-Progress. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT bo.supplier_name, COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, o.machine_name, bo.bought_out_name AS item_name,
+         bo.status, chatbot.num(bo.cost)::float8 AS cost, chatbot.dt(bo.delivery_date)::text AS delivery_date,
+         o.status AS order_status, COUNT(*) OVER () AS total_matches
+  FROM production_machine_boughtout bo
+  JOIN order_confirmation o ON o.id = bo.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE $1::text <> '' AND bo.supplier_name ILIKE '%' || $1 || '%'
+    AND ($2::text = '' OR bo.status ILIKE '%' || $2 || '%')
+  ORDER BY bo.updated_at DESC
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: list-purchase-orders
+type: postgres-sql
+source: process-mgmt-db
+description: "Purchase orders sent to suppliers, with totals including GST, newest first."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a PO number, supplier or order number. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT po.po_no, chatbot.dt(po.po_date)::text AS po_date, po.supplier_name, COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no,
+         chatbot.num(po.subtotal)::float8 AS subtotal, chatbot.num(po.gst_amount)::float8 AS gst_amount,
+         chatbot.num(po.net_total)::float8 AS net_total, po.payment_terms, po.delivery_schedule,
+         COUNT(*) OVER () AS total_matches
+  FROM purchase_order po
+  LEFT JOIN order_confirmation o ON o.id = po.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE po.is_active
+    AND ($1::text = '' OR po.po_no ILIKE '%' || $1 || '%' OR po.supplier_name ILIKE '%' || $1 || '%' OR COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%')
+    AND ($2::text = '' OR chatbot.dt(po.po_date) >= NULLIF($2, '')::date)
+    AND ($3::text = '' OR chatbot.dt(po.po_date) < NULLIF($3, '')::date + 1)
+  ORDER BY po.created_at DESC
+  LIMIT LEAST(GREATEST($4::int, 1), 200)
+---
+kind: tool
+name: list-delivery-challans
+type: postgres-sql
+source: process-mgmt-db
+description: "Delivery challans for parts sent out to vendors, newest first."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a challan number, vendor, part or order number. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT dc.challan_no, chatbot.dt(dc.challan_date)::text AS challan_date, dc.vendor_name, dc.part_name, dc.part_code,
+         COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, dc.dispatch_mode, dc.vehicle_no, chatbot.num(dc.total_value)::float8 AS total_value,
+         COUNT(*) OVER () AS total_matches
+  FROM delivery_challan dc
+  LEFT JOIN order_confirmation o ON o.id = dc.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE dc.is_active
+    AND ($1::text = '' OR dc.challan_no ILIKE '%' || $1 || '%' OR dc.vendor_name ILIKE '%' || $1 || '%'
+         OR dc.part_name ILIKE '%' || $1 || '%' OR COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%')
+    AND ($2::text = '' OR chatbot.dt(dc.challan_date) >= NULLIF($2, '')::date)
+    AND ($3::text = '' OR chatbot.dt(dc.challan_date) < NULLIF($3, '')::date + 1)
+  ORDER BY dc.created_at DESC
+  LIMIT LEAST(GREATEST($4::int, 1), 200)
+---
+kind: tool
+name: list-vendor-quotations
+type: postgres-sql
+source: process-mgmt-db
+description: "Quotations received from vendors for part processes. One row per process with cost and delivery days, newest first."
+parameters:
+  - name: status
+    type: string
+    description: "Pending Approval, Approved or Rejected. Empty for all."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a quotation number, vendor or part. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT q.quotation_no, q.quotation_date::date::text AS quotation_date, v.vendor_name, p.part_name, p.part_code,
+         d ->> 'process_name' AS process_name, chatbot.num(d ->> 'cost')::float8 AS cost, chatbot.num(d ->> 'delivery_time')::float8 AS delivery_days,
+         q.status, ab.emp_name AS approved_or_rejected_by, COALESCE(q.approval_remarks, q.reason) AS decision_remarks, q.remarks,
+         COUNT(*) OVER () AS total_matches
+  FROM vendor_quotation q
+  LEFT JOIN LATERAL jsonb_array_elements(chatbot.arr(q.data::text)) d ON true
+  LEFT JOIN vendors v ON v.id = q.vendor_id
+  LEFT JOIN parts p ON p.id = q.part_id
+  LEFT JOIN users ab ON ab.id = q.approved_by
+  WHERE ($1::text = '' OR LOWER(q.status) = LOWER($1))
+    AND ($2::text = '' OR q.quotation_no ILIKE '%' || $2 || '%' OR v.vendor_name ILIKE '%' || $2 || '%' OR p.part_name ILIKE '%' || $2 || '%')
+    AND ($3::text = '' OR q.quotation_date >= NULLIF($3, '')::date)
+    AND ($4::text = '' OR q.quotation_date < NULLIF($4, '')::date + 1)
+  ORDER BY q.created_at DESC, 6
+  LIMIT LEAST(GREATEST($5::int, 1), 200)
+---
+kind: tool
+name: list-supplier-quotations
+type: postgres-sql
+source: process-mgmt-db
+description: "Quotations received from suppliers for boughtout items, with cost, delivery days and approval, newest first."
+parameters:
+  - name: status
+    type: string
+    description: "Pending Approval, Approved or Rejected. Empty for all."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a quotation number, supplier or item. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT q.quotation_no, q.quotation_date::date::text AS quotation_date, s.supplier_name, b.bought_out_name,
+         q.cost::float8 AS cost, q.delivery_time::float8 AS delivery_days, q.status, ab.emp_name AS approved_or_rejected_by,
+         COALESCE(q.approval_remarks, q.reason) AS decision_remarks, q.remarks, COUNT(*) OVER () AS total_matches
+  FROM supplier_quotation q
+  LEFT JOIN suppliers s ON s.id = q.supplier_id
+  LEFT JOIN bought_out b ON b.id = q.bought_out_id
+  LEFT JOIN users ab ON ab.id = q.approved_by
+  WHERE ($1::text = '' OR LOWER(q.status) = LOWER($1))
+    AND ($2::text = '' OR q.quotation_no ILIKE '%' || $2 || '%' OR s.supplier_name ILIKE '%' || $2 || '%' OR b.bought_out_name ILIKE '%' || $2 || '%')
+    AND ($3::text = '' OR q.quotation_date >= NULLIF($3, '')::date)
+    AND ($4::text = '' OR q.quotation_date < NULLIF($4, '')::date + 1)
+  ORDER BY q.created_at DESC
+  LIMIT LEAST(GREATEST($5::int, 1), 200)
+---
+kind: tool
+name: delivery-performance
+type: postgres-sql
+source: process-mgmt-db
+description: "How punctual vendors and suppliers are: finished deliveries, on time, late, percent on time and average days late. Compares the completion date with the latest agreed delivery date, so a rescheduled delivery counts as on time if it met the new date."
+parameters:
+  - name: party_type
+    type: string
+    description: "vendor or supplier. Empty for both."
+    default: ""
+  - name: vendor_or_supplier
+    type: string
+    description: "Part of a vendor or supplier name. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Completed from, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "Completed to, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+statement: |
+  WITH done AS (
+    SELECT 'vendor' AS party_type, pm.vendor_name AS party_name, chatbot.dt(pm.delivery_date) AS due, MAX(h.created_at)::date AS finished
+    FROM production_machine_part pm
+    JOIN production_machine_history h ON h.parent_id = pm.id::text AND h.data ->> 'action' = 'Order process completed by vendor'
+    GROUP BY pm.id
+    UNION ALL
+    SELECT 'supplier', bo.supplier_name, chatbot.dt(bo.delivery_date), MAX(h.created_at)::date
+    FROM production_machine_boughtout bo
+    JOIN production_machine_history h ON h.parent_id = bo.id::text AND h.data ->> 'action' = 'Accepted Delivery'
+    GROUP BY bo.id
+  )
+  SELECT party_type, party_name, COUNT(*) AS finished, COUNT(*) FILTER (WHERE finished <= due) AS on_time,
+         COUNT(*) FILTER (WHERE finished > due) AS late, COUNT(*) FILTER (WHERE due IS NULL) AS no_delivery_date,
+         ROUND(COUNT(*) FILTER (WHERE finished <= due) * 100.0 / NULLIF(COUNT(due), 0))::int AS on_time_percent,
+         ROUND(AVG(finished - due) FILTER (WHERE finished > due), 1)::float8 AS average_days_late
+  FROM done
+  WHERE party_name IS NOT NULL
+    AND ($1::text = '' OR party_type = LOWER($1))
+    AND ($2::text = '' OR party_name ILIKE '%' || $2 || '%')
+    AND ($3::text = '' OR finished >= NULLIF($3, '')::date)
+    AND ($4::text = '' OR finished < NULLIF($4, '')::date + 1)
+  GROUP BY 1, 2
+  ORDER BY 1, on_time_percent DESC NULLS LAST, 3 DESC
+  LIMIT 200
+---
+kind: tool
+name: get-purchase-document-items
+type: postgres-sql
+source: process-mgmt-db
+description: "Line items of a purchase order or delivery challan."
+parameters:
+  - name: document_no
+    type: string
+    description: "PO or challan number or part of it, e.g. CE/PO/26-27/001 or CE/DC/001."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH doc AS (
+    SELECT 'purchase order' AS document_type, po_no AS document_no, supplier_name AS party_name, NULL::text AS part_name, line_items::text AS items FROM purchase_order
+    UNION ALL
+    SELECT 'delivery challan', challan_no, vendor_name, part_name, line_items::text FROM delivery_challan
+  )
+  SELECT doc.document_type, doc.document_no, doc.party_name, doc.part_name,
+         COALESCE(i ->> 'description', i ->> 'process_name') AS item, chatbot.num(i ->> 'qty')::float8 AS qty, i ->> 'uom' AS unit,
+         chatbot.num(i ->> 'rate')::float8 AS rate, chatbot.num(i ->> 'amount')::float8 AS amount, i ->> 'remarks' AS remarks,
+         COUNT(*) OVER () AS total_matches
+  FROM doc CROSS JOIN LATERAL jsonb_array_elements(chatbot.arr(doc.items)) i
+  WHERE $1::text <> '' AND doc.document_no ILIKE '%' || $1 || '%'
+  ORDER BY 1, 2
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-vendor-invoices
+type: postgres-sql
+source: process-mgmt-db
+description: "Invoice files uploaded for vendor work, with order, part and process, newest first. These are uploaded files, so the amounts inside them are not known."
+parameters:
+  - name: search
+    type: string
+    description: "Part of an order number, vendor or part. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT v.vendor_name, COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, p.part_name, i.process AS process_name, i.file_name, u.emp_name AS uploaded_by,
+         to_char(i.created_at, 'YYYY-MM-DD') AS uploaded_on, COUNT(*) OVER () AS total_matches
+  FROM vendor_process_invoices i
+  LEFT JOIN vendors v ON v.id::text = i.vendor_id
+  LEFT JOIN parts p ON p.id::text = i.part_id
+  LEFT JOIN order_confirmation o ON o.id::text = i.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN users u ON u.id::text = i.uploaded_by
+  WHERE i.is_active
+    AND ($1::text = '' OR v.vendor_name ILIKE '%' || $1 || '%' OR p.part_name ILIKE '%' || $1 || '%' OR (o.id IS NOT NULL AND COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%'))
+    AND ($2::text = '' OR i.created_at >= NULLIF($2, '')::date)
+    AND ($3::text = '' OR i.created_at < NULLIF($3, '')::date + 1)
+  ORDER BY i.created_at DESC
+  LIMIT LEAST(GREATEST($4::int, 1), 200)
+---
+# ===================== FINANCE =====================
+kind: tool
+name: list-transactions
+type: postgres-sql
+source: process-mgmt-db
+description: "Individual payments and receipts, newest first. For totals use finance-summary instead of adding these up."
+parameters:
+  - name: transaction_type
+    type: string
+    description: "Pay (money out) or Receive (money in). Empty for both."
+    default: ""
+  - name: with_tax
+    type: string
+    description: "with_tax or without_tax to filter by tax classification. Empty for both."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a category, payee, customer, order number or remark. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT to_char(t.created_at, 'YYYY-MM-DD') AS date, t.transaction_type, t.category_name,
+         chatbot.num(t.amount)::float8 AS amount, CASE WHEN t.with_tax THEN 'with_tax' ELSE 'without_tax' END AS tax,
+         t.mode, COALESCE(t.payee_name, t.customer_name) AS party,
+         t.order_no, t.remarks, COUNT(*) OVER () AS total_matches
+  FROM finance_transaction t
+  WHERE t.is_active
+    AND ($1::text = '' OR LOWER(t.transaction_type) = LOWER($1))
+    AND ($2::text = '' OR ($2 = 'with_tax' AND t.with_tax) OR ($2 = 'without_tax' AND NOT t.with_tax))
+    AND ($3::text = '' OR concat_ws(' ', t.category_name, t.payee_name, t.customer_name, t.order_no, t.remarks) ILIKE '%' || $3 || '%')
+    AND ($4::text = '' OR t.created_at >= NULLIF($4, '')::date)
+    AND ($5::text = '' OR t.created_at < NULLIF($5, '')::date + 1)
+  ORDER BY t.created_at DESC
+  LIMIT LEAST(GREATEST($6::int, 1), 200)
+---
+kind: tool
+name: finance-summary
+type: postgres-sql
+source: process-mgmt-db
+description: "Total paid and received by month, category and tax classification. Use for spending, income and \"how much did we pay\" questions."
+parameters:
+  - name: transaction_type
+    type: string
+    description: "Pay (money out) or Receive (money in). Empty for both."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+statement: |
+  SELECT to_char(t.created_at, 'YYYY-MM') AS month, t.transaction_type, t.category_name,
+         CASE WHEN t.with_tax THEN 'with_tax' ELSE 'without_tax' END AS tax,
+         COUNT(*) AS transactions, SUM(chatbot.num(t.amount))::float8 AS total_amount,
+         (SUM(SUM(chatbot.num(t.amount))) OVER (PARTITION BY t.transaction_type))::float8 AS type_total_for_period
+  FROM finance_transaction t
+  WHERE t.is_active
+    AND ($1::text = '' OR LOWER(t.transaction_type) = LOWER($1))
+    AND ($2::text = '' OR t.created_at >= NULLIF($2, '')::date)
+    AND ($3::text = '' OR t.created_at < NULLIF($3, '')::date + 1)
+  GROUP BY 1, 2, 3, 4
+  ORDER BY 1 DESC, 2, 6 DESC
+  LIMIT 200
+---
+kind: tool
+name: get-budget-cap-status
+type: postgres-sql
+source: process-mgmt-db
+description: "The budget cap: a single running total (no periods) that grows automatically by each order's approved value as it is confirmed - never entered manually. Shows cap amount, amount paid so far split by with-tax and without-tax, and the pending limit (cap minus with-tax payments only). Same calculation as the finance screen."
+statement: |
+  WITH cap AS (
+    SELECT COALESCE(chatbot.num(cap_amount), 0) AS cap_amount FROM finance_budget_cap WHERE is_active LIMIT 1
+  ),
+  paid AS (
+    SELECT COALESCE(SUM(chatbot.num(amount)) FILTER (WHERE with_tax), 0) AS with_tax_paid,
+           COALESCE(SUM(chatbot.num(amount)) FILTER (WHERE NOT with_tax), 0) AS without_tax_paid
+    FROM finance_transaction WHERE is_active AND transaction_type = 'Pay'
+  )
+  SELECT cap.cap_amount::float8 AS cap_amount,
+         (paid.with_tax_paid + paid.without_tax_paid)::float8 AS total_paid,
+         paid.with_tax_paid::float8 AS with_tax_paid,
+         paid.without_tax_paid::float8 AS without_tax_paid,
+         GREATEST(cap.cap_amount - paid.with_tax_paid, 0)::float8 AS pending_limit,
+         ROUND(paid.with_tax_paid * 100 / NULLIF(cap.cap_amount, 0), 2)::float8 AS percent_used,
+         (paid.with_tax_paid > cap.cap_amount) AS is_exceeded
+  FROM cap, paid
+---
+kind: tool
+name: list-pending-payments
+type: postgres-sql
+source: process-mgmt-db
+description: "Amount still owed to each vendor and supplier, largest first, with the overall total."
+parameters:
+  - name: party_type
+    type: string
+    description: "vendor or supplier. Empty for both."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a vendor or supplier name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH due AS (
+    SELECT 'vendor' AS party_type, vendor_name AS party_name, chatbot.num(pending_payment) AS pending
+    FROM vendors WHERE is_active
+    UNION ALL
+    SELECT 'supplier', supplier_name, chatbot.num(pending_payment) FROM suppliers WHERE is_active
+  )
+  SELECT party_type, party_name, pending::float8 AS pending_amount,
+         (SUM(pending) OVER ())::float8 AS total_pending, COUNT(*) OVER () AS total_matches
+  FROM due
+  WHERE pending > 0
+    AND ($1::text = '' OR party_type = LOWER($1))
+    AND ($2::text = '' OR party_name ILIKE '%' || $2 || '%')
+  ORDER BY pending DESC
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: list-invoices
+type: postgres-sql
+source: process-mgmt-db
+description: "Customer invoices with subtotal, IGST and total, newest first. grand_total is the sum of every matching invoice."
+parameters:
+  - name: search
+    type: string
+    description: "Part of an invoice number, customer or order number. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT i.invoice_no, chatbot.dt(i.invoice_date)::text AS invoice_date, i.customer_name, COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no,
+         chatbot.num(i.subtotal)::float8 AS subtotal, chatbot.num(i.igst_amount)::float8 AS igst_amount,
+         chatbot.num(i.total)::float8 AS total, (SUM(chatbot.num(i.total)) OVER ())::float8 AS grand_total,
+         COUNT(*) OVER () AS total_matches
+  FROM invoice i
+  LEFT JOIN order_confirmation o ON o.id = i.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE i.is_active
+    AND ($1::text = '' OR i.invoice_no ILIKE '%' || $1 || '%' OR i.customer_name ILIKE '%' || $1 || '%' OR COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%')
+    AND ($2::text = '' OR chatbot.dt(i.invoice_date) >= NULLIF($2, '')::date)
+    AND ($3::text = '' OR chatbot.dt(i.invoice_date) < NULLIF($3, '')::date + 1)
+  ORDER BY i.created_at DESC
+  LIMIT LEAST(GREATEST($4::int, 1), 200)
+---
+kind: tool
+name: order-cost-summary
+type: postgres-sql
+source: process-mgmt-db
+description: "Money view of each order: approved value, vendor and boughtout cost entered so far, amounts paid out and received, and the value left after entered costs. That figure is not profit: it leaves out costs not entered yet, in-house work and overheads."
+parameters:
+  - name: search
+    type: string
+    description: "Part of an order number, customer or machine name. Empty for all."
+    default: ""
+  - name: status
+    type: string
+    description: "Initiated, In-Progress, Assembly Completed or Order Closed. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, c.customer_name, o.machine_name, o.status, v.approved_value::float8 AS approved_value,
+         p.cost::float8 AS vendor_cost, b.cost::float8 AS boughtout_cost, (v.approved_value - p.cost - b.cost)::float8 AS value_left_after_costs,
+         p.missing + b.missing AS items_without_cost, vp.paid::float8 AS paid_to_vendors, sp.paid::float8 AS paid_to_suppliers,
+         r.received::float8 AS received_from_customer, COUNT(*) OVER () AS total_matches
+  FROM order_confirmation o
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN customers c ON c.id = o.customer_id
+  CROSS JOIN LATERAL (SELECT chatbot.num(COALESCE(q.approved_cost, sq.approved_cost)) AS approved_value) v
+  CROSS JOIN LATERAL (SELECT COALESCE(SUM(chatbot.num(cost)), 0) AS cost,
+                             COUNT(*) FILTER (WHERE chatbot.num(cost) IS NULL AND COALESCE(chatbot.num(order_qty), 1) > 0) AS missing
+                      FROM production_machine_part WHERE order_id = o.id) p
+  CROSS JOIN LATERAL (SELECT COALESCE(SUM(chatbot.num(cost)), 0) AS cost,
+                             COUNT(*) FILTER (WHERE chatbot.num(cost) IS NULL AND COALESCE(chatbot.num(order_qty), 1) > 0) AS missing
+                      FROM production_machine_boughtout WHERE order_id = o.id) b
+  CROSS JOIN LATERAL (SELECT COALESCE(SUM(chatbot.num(paid_amount)), 0) AS paid FROM vendor_payments WHERE is_active AND order_id = o.id::text) vp
+  CROSS JOIN LATERAL (SELECT COALESCE(SUM(chatbot.num(paid_amount)), 0) AS paid FROM supplier_payments WHERE is_active AND order_id = o.id::text) sp
+  CROSS JOIN LATERAL (SELECT COALESCE(SUM(chatbot.num(amount)), 0) AS received FROM finance_transaction
+                      WHERE is_active AND transaction_type = 'Receive' AND order_id = o.id::text) r
+  WHERE o.status IS NOT NULL
+    AND ($1::text = '' OR COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $1 || '%' OR c.customer_name ILIKE '%' || $1 || '%' OR o.machine_name ILIKE '%' || $1 || '%')
+    AND ($2::text = '' OR LOWER(o.status) = LOWER($2))
+  ORDER BY o.created_at DESC
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: list-party-payments
+type: postgres-sql
+source: process-mgmt-db
+description: "Payments made to vendors and suppliers with order, item, mode, tax classification and who recorded them, newest first. total_paid covers every matching payment."
+parameters:
+  - name: party_type
+    type: string
+    description: "vendor or supplier. Empty for both."
+    default: ""
+  - name: with_tax
+    type: string
+    description: "with_tax or without_tax to filter by tax classification. Empty for both."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of a vendor, supplier, item or order number. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH pay AS (
+    SELECT 'vendor' AS party_type, v.vendor_name AS party_name, p.part_name AS item_name, x.process, x.order_id, x.paid_amount, x.mode, x.remarks, x.paid_by, x.created_at, x.with_tax
+    FROM vendor_payments x LEFT JOIN vendors v ON v.id::text = x.vendor_id LEFT JOIN parts p ON p.id::text = x.part_id WHERE x.is_active
+    UNION ALL
+    SELECT 'supplier', s.supplier_name, b.bought_out_name, NULL, x.order_id, x.paid_amount, x.mode, x.remarks, x.paid_by, x.created_at, x.with_tax
+    FROM supplier_payments x LEFT JOIN suppliers s ON s.id::text = x.supplier_id LEFT JOIN bought_out b ON b.id::text = x.bought_out_id WHERE x.is_active
+  )
+  SELECT to_char(pay.created_at, 'YYYY-MM-DD') AS paid_on, pay.party_type, pay.party_name, pay.item_name, pay.process AS process_name,
+         CASE WHEN o.id IS NOT NULL THEN COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) END AS order_no, chatbot.num(pay.paid_amount)::float8 AS paid_amount,
+         CASE WHEN COALESCE(pay.with_tax, true) THEN 'with_tax' ELSE 'without_tax' END AS tax, pay.mode, pay.remarks,
+         u.emp_name AS recorded_by, (SUM(chatbot.num(pay.paid_amount)) OVER ())::float8 AS total_paid, COUNT(*) OVER () AS total_matches
+  FROM pay
+  LEFT JOIN order_confirmation o ON o.id::text = pay.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  LEFT JOIN users u ON u.id::text = pay.paid_by
+  WHERE ($1::text = '' OR pay.party_type = LOWER($1))
+    AND ($2::text = '' OR ($2 = 'with_tax' AND COALESCE(pay.with_tax, true)) OR ($2 = 'without_tax' AND NOT COALESCE(pay.with_tax, true)))
+    AND ($3::text = '' OR pay.party_name ILIKE '%' || $3 || '%' OR pay.item_name ILIKE '%' || $3 || '%' OR (o.id IS NOT NULL AND COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) ILIKE '%' || $3 || '%'))
+    AND ($4::text = '' OR pay.created_at >= NULLIF($4, '')::date)
+    AND ($5::text = '' OR pay.created_at < NULLIF($5, '')::date + 1)
+  ORDER BY pay.created_at DESC
+  LIMIT LEAST(GREATEST($6::int, 1), 200)
+---
+kind: tool
+name: list-unpaid-boughtouts
+type: postgres-sql
+source: process-mgmt-db
+description: "Boughtout items not fully paid, with cost, paid and balance, largest balance first. An item at status Payment Pending is waiting for payment before the supplier delivers."
+parameters:
+  - name: supplier_name
+    type: string
+    description: "Part of the supplier name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT COALESCE(q.quotation_no, sq.quotation_no, 'ORD-' || LEFT(o.id::text, 8)) AS order_no, bo.supplier_name, bo.bought_out_name, bo.status, x.cost::float8 AS cost, x.paid::float8 AS paid_amount,
+         (x.cost - x.paid)::float8 AS balance, chatbot.dt(bo.delivery_date)::text AS delivery_date,
+         (SUM(x.cost - x.paid) OVER ())::float8 AS total_balance, COUNT(*) OVER () AS total_matches
+  FROM production_machine_boughtout bo
+  CROSS JOIN LATERAL (SELECT chatbot.num(bo.cost) AS cost, COALESCE(chatbot.num(bo.paid_amount), 0) AS paid) x
+  JOIN order_confirmation o ON o.id = bo.order_id
+  LEFT JOIN machine_quotation q ON q.id = o.quotation_id
+  LEFT JOIN spares_quotation sq ON sq.id = o.spares_quotation_id
+  WHERE bo.supplier_id IS NOT NULL AND bo.status <> 'Supplier Rejected' AND x.cost > x.paid
+    AND ($1::text = '' OR bo.supplier_name ILIKE '%' || $1 || '%')
+  ORDER BY x.cost - x.paid DESC
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: get-invoice-items
+type: postgres-sql
+source: process-mgmt-db
+description: "Line items, tax, transport and delivery details of a customer invoice."
+parameters:
+  - name: invoice_no
+    type: string
+    description: "Invoice number or part of it, e.g. NO-CE-26/27-001."
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT inv.invoice_no, inv.customer_name, i ->> 'description' AS item, i ->> 'hsn_sac' AS hsn_sac, chatbot.num(i ->> 'qty')::float8 AS qty,
+         i ->> 'unit' AS unit, chatbot.num(i ->> 'rate')::float8 AS rate, chatbot.num(i ->> 'amount')::float8 AS amount,
+         chatbot.num(inv.insurance_charges)::float8 AS insurance_charges, inv.igst_percent, chatbot.num(inv.total)::float8 AS invoice_total,
+         inv.mode_of_payment, inv.terms_of_delivery, inv.dispatched_through, inv.vehicle_no, inv.destination, COUNT(*) OVER () AS total_matches
+  FROM invoice inv
+  LEFT JOIN LATERAL jsonb_array_elements(chatbot.arr(inv.line_items::text)) i ON true
+  WHERE inv.is_active AND $1::text <> '' AND inv.invoice_no ILIKE '%' || $1 || '%'
+  ORDER BY 1
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-finance-categories
+type: postgres-sql
+source: process-mgmt-db
+description: "Finance category master: name, whether it is for payments, receipts or both, its default tax classification (with_tax, used to pre-fill the payment entry screen), and how often it has been used."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a category name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT f.category_name, f.type, CASE WHEN f.with_tax THEN 'with_tax' ELSE 'without_tax' END AS default_tax,
+         f.is_system, COUNT(t.id) AS transactions, COUNT(*) OVER () AS total_matches
+  FROM finance_category f
+  LEFT JOIN finance_transaction t ON t.category_id = f.id::text AND t.is_active
+  WHERE f.is_active AND ($1::text = '' OR f.category_name ILIKE '%' || $1 || '%')
+  GROUP BY f.id, f.category_name, f.type, f.with_tax, f.is_system
+  ORDER BY 1
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+# ===================== HR =====================
+kind: tool
+name: get-daily-attendance
+type: postgres-sql
+source: process-mgmt-db
+description: "Attendance of every active employee for one day: Present, Leave, Absent or Not checked in, with times (India time) and hours worked."
+parameters:
+  - name: date
+    type: string
+    description: "Date, YYYY-MM-DD. Empty for today."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of an employee name or code. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH d AS (SELECT COALESCE(NULLIF($1::text, '')::date, CURRENT_DATE) AS day)
+  SELECT u.emp_name, u.emp_code, d.day::text AS date,
+         CASE WHEN a.is_leave THEN 'Leave' WHEN a.check_in_time IS NOT NULL THEN 'Present'
+              WHEN d.day < CURRENT_DATE THEN 'Absent' ELSE 'Not checked in' END AS attendance_status,
+         to_char(to_timestamp(chatbot.num(a.check_in_time)::float8 / 1000), 'HH24:MI') AS check_in, to_char(to_timestamp(chatbot.num(a.check_out_time)::float8 / 1000), 'HH24:MI') AS check_out,
+         ROUND(chatbot.num(a.total_working_hrs) / 3600000, 2)::float8 AS working_hours, ROUND(chatbot.num(a.total_break_hrs) / 3600000, 2)::float8 AS break_hours,
+         COUNT(*) OVER () AS total_matches
+  FROM users u
+  CROSS JOIN d
+  LEFT JOIN attendance a ON a.user_id = u.id AND a.attendance_date::date = d.day
+  WHERE u.is_active AND ($2::text = '' OR u.emp_name ILIKE '%' || $2 || '%' OR u.emp_code ILIKE '%' || $2 || '%')
+  ORDER BY u.emp_name
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: get-monthly-attendance
+type: postgres-sql
+source: process-mgmt-db
+description: "Days worked, leave days and total hours per employee for one month."
+parameters:
+  - name: month
+    type: string
+    description: "Month as YYYY-MM."
+  - name: search
+    type: string
+    description: "Part of an employee name or code. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  WITH m AS (SELECT ($1::text || '-01')::date AS start)
+  SELECT u.emp_name, u.emp_code, $1::text AS month,
+         COUNT(a.id) FILTER (WHERE NOT a.is_leave) AS working_days,
+         COUNT(a.id) FILTER (WHERE a.is_leave) AS leave_days,
+         ROUND(COALESCE(SUM(chatbot.num(a.total_working_hrs)), 0) / 3600000, 2)::float8 AS working_hours,
+         COUNT(*) OVER () AS total_matches
+  FROM users u
+  CROSS JOIN m
+  LEFT JOIN attendance a ON a.user_id = u.id AND a.attendance_date >= m.start AND a.attendance_date < m.start + INTERVAL '1 month'
+  WHERE u.is_active AND ($2::text = '' OR u.emp_name ILIKE '%' || $2 || '%' OR u.emp_code ILIKE '%' || $2 || '%')
+  GROUP BY u.id, u.emp_name, u.emp_code
+  ORDER BY u.emp_name
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: list-leave-requests
+type: postgres-sql
+source: process-mgmt-db
+description: "Leave requests with status and approver, by leave date, latest first."
+parameters:
+  - name: status
+    type: string
+    description: "Pending, Approved or Rejected. Empty for all."
+    default: ""
+  - name: search
+    type: string
+    description: "Part of an employee name or code. Empty for all."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT u.emp_name, l.emp_code, l.leave_date::date::text AS leave_date, l.description AS reason, l.status,
+         ap.emp_name AS approved_by, l.remarks, COUNT(*) OVER () AS total_matches
+  FROM leave_request l
+  LEFT JOIN users u ON u.id = l.user_id
+  LEFT JOIN users ap ON ap.id = l.approved_user_id
+  WHERE ($1::text = '' OR LOWER(l.status) = LOWER($1))
+    AND ($2::text = '' OR u.emp_name ILIKE '%' || $2 || '%' OR l.emp_code ILIKE '%' || $2 || '%')
+    AND ($3::text = '' OR l.leave_date >= NULLIF($3, '')::date)
+    AND ($4::text = '' OR l.leave_date < NULLIF($4, '')::date + 1)
+  ORDER BY l.leave_date DESC
+  LIMIT LEAST(GREATEST($5::int, 1), 200)
+---
+kind: tool
+name: list-attendance-entries
+type: postgres-sql
+source: process-mgmt-db
+description: "Attendance entries in a date range with break count, screen-time alerts, whether verified, and remarks. Use for verification, breaks and alerts. For who was present or absent use get-daily-attendance."
+parameters:
+  - name: search
+    type: string
+    description: "Part of an employee name or code. Empty for all."
+    default: ""
+  - name: verified
+    type: string
+    description: "yes or no. Empty for both."
+    default: ""
+  - name: from_date
+    type: string
+    description: "Start date, YYYY-MM-DD, inclusive. Empty for no start."
+    default: ""
+  - name: to_date
+    type: string
+    description: "End date, YYYY-MM-DD, inclusive. Empty for no end."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT u.emp_name, a.attendance_date::date::text AS date, a.is_leave, to_char(to_timestamp(chatbot.num(a.check_in_time)::float8 / 1000), 'HH24:MI') AS check_in, to_char(to_timestamp(chatbot.num(a.check_out_time)::float8 / 1000), 'HH24:MI') AS check_out,
+         ROUND(chatbot.num(a.total_working_hrs) / 3600000, 2)::float8 AS working_hours, jsonb_array_length(chatbot.arr(a.break_details)) AS breaks, ROUND(chatbot.num(a.total_break_hrs) / 3600000, 2)::float8 AS break_hours,
+         a.is_break AS on_break_now, jsonb_array_length(chatbot.arr(a.screen_time_alerts)) AS screen_time_alerts,
+         a.is_verified, a.status AS verification_status, a.remarks, COUNT(*) OVER () AS total_matches
+  FROM attendance a JOIN users u ON u.id = a.user_id
+  WHERE ($1::text = '' OR u.emp_name ILIKE '%' || $1 || '%' OR u.emp_code ILIKE '%' || $1 || '%')
+    AND ($2::text = '' OR a.is_verified = (LOWER($2) IN ('yes', 'true')))
+    AND ($3::text = '' OR a.attendance_date >= NULLIF($3, '')::date)
+    AND ($4::text = '' OR a.attendance_date < NULLIF($4, '')::date + 1)
+  ORDER BY a.attendance_date DESC, u.emp_name
+  LIMIT LEAST(GREATEST($5::int, 1), 200)
+---
+# ===================== ADMIN =====================
+kind: tool
+name: list-users
+type: postgres-sql
+source: process-mgmt-db
+description: "Employees with code, role and category. Never includes salary, personal details or passwords."
+parameters:
+  - name: search
+    type: string
+    description: "Part of an employee name, code or role. Empty for all."
+    default: ""
+  - name: active
+    type: string
+    description: "yes, no, or empty for active only."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT u.emp_name, u.emp_code, r.role_name, u.category, u.is_active, COUNT(*) OVER () AS total_matches
+  FROM users u LEFT JOIN roles r ON r.id::text = u.role_id::text
+  WHERE u.is_active = (LOWER($2::text) NOT IN ('no', 'false'))
+    AND ($1::text = '' OR u.emp_name ILIKE '%' || $1 || '%' OR u.emp_code ILIKE '%' || $1 || '%' OR r.role_name ILIKE '%' || $1 || '%')
+  ORDER BY u.emp_name
+  LIMIT LEAST(GREATEST($3::int, 1), 200)
+---
+kind: tool
+name: list-roles
+type: postgres-sql
+source: process-mgmt-db
+description: "Roles with number of active users, dashboard, and the screens each role can open with its permissions."
+parameters:
+  - name: search
+    type: string
+    description: "Part of a role or screen name. Empty for all."
+    default: ""
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT x.*, COUNT(*) OVER () AS total_matches FROM (
+    SELECT r.role_name, r.role_code,
+           (SELECT COUNT(*) FROM users u WHERE u.role_id::text = r.id::text AND u.is_active) AS active_users,
+           COALESCE(d.name, r.dashboard) AS dashboard,
+           (SELECT string_agg((s ->> 'name') || ' (' || COALESCE((SELECT string_agg(p, '/') FROM jsonb_array_elements_text(chatbot.arr(COALESCE(s ->> 'actions', s ->> 'permission'))) p), 'none') || ')', ', ')
+            FROM jsonb_array_elements(chatbot.arr(r.screens::text)) s) AS screens
+    FROM roles r LEFT JOIN custom_dashboards d ON r.dashboard = 'custom:' || d.id::text
+    WHERE r.is_active
+  ) x
+  WHERE $1::text = '' OR x.role_name ILIKE '%' || $1 || '%' OR x.screens ILIKE '%' || $1 || '%'
+  ORDER BY 1
+  LIMIT LEAST(GREATEST($2::int, 1), 200)
+---
+kind: tool
+name: list-custom-dashboards
+type: postgres-sql
+source: process-mgmt-db
+description: "Custom dashboards, the widgets on each, and the roles that use them."
+parameters:
+  - name: limit
+    type: integer
+    description: "Maximum rows to return (1-200)."
+    default: 50
+statement: |
+  SELECT d.name, (SELECT string_agg(w ->> 'widgetKey', ', ') FROM jsonb_array_elements(chatbot.arr(d.widgets::text)) w) AS widgets,
+         (SELECT string_agg(r.role_name, ', ') FROM roles r WHERE r.is_active AND r.dashboard = 'custom:' || d.id::text) AS used_by_roles,
+         COUNT(*) OVER () AS total_matches
+  FROM custom_dashboards d WHERE d.is_active
+  ORDER BY 1
+  LIMIT LEAST(GREATEST($1::int, 1), 200)
+---
+# ===================== TOOLSETS =====================
+kind: toolset
+name: orders
+tools:
+  - dashboard-summary
+  - list-orders
+  - get-order-progress
+  - list-order-parts
+  - list-order-boughtouts
+  - get-order-history
+  - list-overdue-items
+  - list-upcoming-deliveries
+  - list-parts-awaiting-receipt
+  - list-items-ready-for-assembly
+  - get-assembly-status
+  - get-order-details
+  - list-order-progress
+  - list-acceptance-status
+  - list-rescheduled-deliveries
+  - list-pending-documents
+  - list-recent-activity
+---
+kind: toolset
+name: engineering
+tools:
+  - list-assemblies
+  - get-assembly-contents
+  - get-machine-structure
+  - get-machine-requirements
+  - find-item-usage
+  - get-part-processes
+  - list-machine-boughtouts
+  - list-processes
+  - list-attachments
+---
+kind: toolset
+name: inventory
+tools:
+  - search-parts
+  - list-low-stock-parts
+  - search-boughtouts
+  - list-machines
+  - list-machine-parts
+---
+kind: toolset
+name: sales
+tools:
+  - list-enquiries
+  - list-quotations
+  - list-quotation-reminders
+  - quotation-summary
+  - search-customers
+  - get-quotation-details
+  - list-quotation-revisions
+  - list-spares-quotation-items
+  - get-enquiry-details
+  - enquiry-summary
+  - follow-up-performance
+---
+kind: toolset
+name: purchase
+tools:
+  - search-vendors
+  - compare-vendor-prices
+  - list-vendor-work
+  - search-suppliers
+  - list-supplier-items
+  - list-purchase-orders
+  - list-delivery-challans
+  - list-vendor-quotations
+  - list-supplier-quotations
+  - delivery-performance
+  - get-purchase-document-items
+  - list-vendor-invoices
+---
+kind: toolset
+name: finance
+tools:
+  - list-transactions
+  - finance-summary
+  - get-budget-cap-status
+  - list-pending-payments
+  - list-invoices
+  - order-cost-summary
+  - list-party-payments
+  - list-unpaid-boughtouts
+  - get-invoice-items
+  - list-finance-categories
+---
+kind: toolset
+name: hr
+tools:
+  - get-daily-attendance
+  - get-monthly-attendance
+  - list-leave-requests
+  - list-attendance-entries
+---
+kind: toolset
+name: admin
+tools:
+  - list-users
+  - list-roles
+  - list-custom-dashboards
