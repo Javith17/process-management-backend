@@ -1,6 +1,6 @@
 // Jenkinsfile for process-management-backend
 // Place at the ROOT of https://github.com/Javith17/process-management-backend
-// Runs on every push to main (GitHub webhook) and deploys on the same VPS.
+// Runs on every push to main (GitHub webhook). Deploys the backend and the chatbot MCP tools (tools.yaml).
 
 pipeline {
     agent any
@@ -11,7 +11,7 @@ pipeline {
     }
 
     environment {
-        DEPLOY_USER = 'root'         // the Linux user that owns the pm2 processes (`ps -o user= -p $(pgrep -f "PM2")`)
+        DEPLOY_USER = 'deploy'       // the Linux user that owns /opt/confiengg and the pm2 process
     }
 
     options {
@@ -33,6 +33,6 @@ pipeline {
 
     post {
         success { echo "Backend deployed: ${env.GIT_COMMIT}" }
-        failure { echo 'Backend deploy FAILED. The previous version keeps running unless the failure was after the pm2 reload. See the log above.' }
+        failure { echo 'Backend deploy FAILED. The log above says which version is running now.' }
     }
 }

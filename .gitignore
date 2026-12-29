@@ -35,3 +35,7 @@ lerna-debug.log*
 !.vscode/extensions.json
 
 chatbot.env
+.env
+src/firebase-service-account.json
+uploads/
+images/
