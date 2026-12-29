@@ -7,11 +7,11 @@
 kind: source
 name: process-mgmt-db
 type: postgres
-host: localhost
-port: 5432
-database: process_mgnt_2
-user: chatbot_ro
-password: read_only_process_mgnt
+host: ${CHATBOT_PG_HOST}
+port: ${CHATBOT_PG_PORT}
+database: ${CHATBOT_PG_DB}
+user: ${CHATBOT_PG_USER}
+password: ${CHATBOT_PG_PASSWORD}
 ---
 # ===================== ORDERS =====================
 kind: tool
