@@ -1,0 +1,20 @@
+# /etc/systemd/system/confiengg-mcp.service
+[Unit]
+Description=Confident Engineering chatbot MCP server
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=mcp
+Group=deploy
+EnvironmentFile=/opt/confiengg/shared/chatbot.env
+ExecStart=/opt/toolbox/node_modules/@toolbox-sdk/server-linux-x64/bin/toolbox --config /opt/confiengg/current/tools.yaml --address 127.0.0.1 --port 5000 --disable-reload --allowed-hosts 127.0.0.1,localhost --allowed-origins http://127.0.0.1:3000
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
